@@ -1,0 +1,162 @@
+export type PortalRoute =
+  | 'home'
+  | 'student-login'
+  | 'student-activate'
+  | 'student-dashboard'
+  | 'admin-login'
+  | 'admin-dashboard'
+  | 'setup';
+
+export interface EnvStatus {
+  supabaseUrlPresent: boolean;
+  supabaseAnonKeyPresent: boolean;
+  supabaseServiceRolePresent: boolean;
+  codePepperPresent: boolean;
+  isConfigured: boolean;
+  missingVars: string[];
+  bootstrapKeyRequired: boolean;
+}
+
+export interface SetupStatus {
+  connected: boolean;
+  schemaReady: boolean;
+  needsUpgradeMigration?: boolean;
+  hasAdmin: boolean;
+  env: EnvStatus;
+  message: string;
+}
+
+export interface PublicAnnouncement {
+  id: string;
+  title: string;
+  body: string;
+  category: 'general' | 'urgent' | 'academic' | 'practical' | 'timetable' | 'administrative';
+  is_pinned: boolean;
+  published_at: string;
+}
+
+export interface PublicSettings {
+  portal_name: string;
+  department_name: string;
+  active_level: number;
+  support_email: string;
+  support_office: string;
+}
+
+export interface PublicOverview {
+  connected: boolean;
+  schemaReady: boolean;
+  settings: PublicSettings | null;
+  announcements: PublicAnnouncement[];
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  role: 'admin' | 'student';
+  username?: string | null;
+  firstName: string;
+  surname: string;
+  matricNumber: string | null;
+}
+
+export interface StudentRecord {
+  id: string;
+  user_id?: string | null;
+  first_name: string;
+  surname: string;
+  other_names?: string | null;
+  matric_number: string;
+  department: string;
+  level: number;
+  payment_status: 'PAID' | 'UNPAID' | 'PENDING' | 'REJECTED';
+  activation_status: 'NOT_ACTIVATED' | 'ACTIVATED' | 'SUSPENDED';
+  created_at?: string;
+  activationCodeStatus?: {
+    id: string;
+    status: 'ACTIVE' | 'EXPIRED' | 'USED' | 'REVOKED';
+    expires_at: string;
+    created_at: string;
+  } | null;
+}
+
+export interface GeneratedCodePayload {
+  plaintextCode: string;
+  expiresAt: string;
+  kind: 'ACTIVATION' | 'RECOVERY';
+  student: {
+    id: string;
+    firstName: string;
+    surname: string;
+    matricNumber: string;
+  };
+}
+
+export interface PaymentHistoryRecord {
+  id: string;
+  amount_ngn: number;
+  payment_date: string;
+  receipt_reference: string;
+  status: 'APPROVED' | 'REJECTED';
+  notes: string | null;
+  created_at: string;
+  students: {
+    id: string;
+    first_name: string;
+    surname: string;
+    matric_number: string;
+  } | null;
+}
+
+export interface AdminStats {
+  totalStudents: number;
+  activatedAccounts: number;
+  paidStudents: number;
+  unpaidStudents: number;
+  uploadedMaterials: number;
+  totalAnnouncements: number;
+}
+
+export interface PortalSettingsRecord {
+  id: number;
+  portal_name: string;
+  department_name: string;
+  active_level: number;
+  class_dues_amount_ngn: number;
+  support_email: string;
+  support_office: string;
+  updated_at: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminOverview {
+  stats: AdminStats;
+  settings: PortalSettingsRecord | null;
+  auditLogs: AuditLogRecord[];
+}
+
+export interface StudentDashboardData {
+  student: StudentRecord;
+  announcements: PublicAnnouncement[];
+  courses: {
+    id: string;
+    course_code: string;
+    course_title: string;
+    level: number;
+    semester: string;
+    units: number;
+    description: string | null;
+  }[];
+  support: {
+    support_email: string;
+    support_office: string;
+  } | null;
+}

@@ -1,0 +1,1441 @@
+import {
+  Activity,
+  Ban,
+  BookOpen,
+  Calendar,
+  Check,
+  Copy,
+  CreditCard,
+  Download,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  Megaphone,
+  Menu,
+  RefreshCw,
+  Settings,
+  Upload,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { useToast } from '../context/ToastContext.tsx';
+import type {
+  AdminOverview,
+  GeneratedCodePayload,
+  PaymentHistoryRecord,
+  PortalRoute,
+  StudentRecord,
+} from '../types/portal.ts';
+
+interface AdminDashboardPageProps {
+  onNavigate: (route: PortalRoute) => void;
+}
+
+type AdminSection = 'overview' | 'students' | 'payments' | 'settings' | 'roadmap';
+
+interface CsvPreviewRow {
+  first_name: string;
+  surname: string;
+  other_names: string;
+  matric_number: string;
+  department: string;
+  level: number;
+  payment_status: string;
+  error?: string;
+}
+
+const MATRIC_PATTERN = /^260403010\d{3}$/;
+const RESERVED_ADMIN_MATRIC = '260403010001';
+
+function parseCsvText(raw: string): CsvPreviewRow[] {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return [];
+
+  const firstParts = lines[0].split(',').map((h) => h.trim().toLowerCase());
+  const hasHeader =
+    firstParts.includes('first_name') ||
+    firstParts.includes('matric_number') ||
+    firstParts.includes('surname');
+
+  const headerMap = hasHeader ? firstParts : ['first_name', 'surname', 'other_names', 'matric_number', 'department', 'level', 'payment_status'];
+  const dataLines = hasHeader ? lines.slice(1) : lines;
+  const seenMatrics = new Set<string>();
+
+  const colVal = (cols: string[], key: string, fallbackIdx: number) => {
+    const idx = headerMap.indexOf(key);
+    if (idx !== -1) return (cols[idx] || '').trim();
+    return hasHeader ? '' : (cols[fallbackIdx] || '').trim();
+  };
+
+  return dataLines.map((line) => {
+    const cols = line.split(',').map((c) => c.trim());
+    const first_name = colVal(cols, 'first_name', 0);
+    const surname = colVal(cols, 'surname', 1);
+    const other_names = colVal(cols, 'other_names', 2);
+    const matric_number = colVal(cols, 'matric_number', 3).replace(/\s+/g, '');
+    const department = colVal(cols, 'department', 4) || 'Civil & Construction Engineering';
+    const level = Number(colVal(cols, 'level', 5) || '100') || 100;
+    const payment_status = (colVal(cols, 'payment_status', 6) || 'UNPAID').toUpperCase();
+
+    let error: string | undefined;
+    if (!first_name || !surname || !matric_number) {
+      error = 'Missing name or matric number';
+    } else if (matric_number === RESERVED_ADMIN_MATRIC) {
+      error = 'Reserved admin matric number';
+    } else if (!MATRIC_PATTERN.test(matric_number)) {
+      error = 'Must be 12 digits starting with 260403010';
+    } else if (seenMatrics.has(matric_number)) {
+      error = 'Duplicate matric in CSV';
+    }
+    if (matric_number) {
+      seenMatrics.add(matric_number);
+    }
+
+    return {
+      first_name,
+      surname,
+      other_names,
+      matric_number,
+      department,
+      level,
+      payment_status,
+      error,
+    };
+  });
+}
+
+export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
+  const { user, authFetch, signOut } = useAuth();
+  const { showToast } = useToast();
+
+  const [section, setSection] = useState<AdminSection>('overview');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [students, setStudents] = useState<StudentRecord[]>([]);
+  const [payments, setPayments] = useState<PaymentHistoryRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Settings form
+  const [duesAmount, setDuesAmount] = useState('500');
+  const [supportEmail, setSupportEmail] = useState('');
+  const [supportOffice, setSupportOffice] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // Student filters & add form
+  const [searchQuery, setSearchQuery] = useState('');
+  const [paymentFilter, setPaymentFilter] = useState<'ALL' | 'PAID' | 'UNPAID' | 'REJECTED'>('ALL');
+  const [newFirstName, setNewFirstName] = useState('');
+  const [newSurname, setNewSurname] = useState('');
+  const [newOtherNames, setNewOtherNames] = useState('');
+  const [newMatric, setNewMatric] = useState('');
+  const [newPaymentStatus, setNewPaymentStatus] = useState<'UNPAID' | 'PAID'>('UNPAID');
+  const [addingStudent, setAddingStudent] = useState(false);
+
+  // CSV preview state
+  const [csvRows, setCsvRows] = useState<CsvPreviewRow[]>([]);
+  const [confirmVerifiedCsvPayments, setConfirmVerifiedCsvPayments] = useState(false);
+  const [importingCsv, setImportingCsv] = useState(false);
+
+  // Payment approval modal/panel state
+  const [selectedPaymentStudent, setSelectedPaymentStudent] = useState<StudentRecord | null>(null);
+  const [payAmount, setPayAmount] = useState('500');
+  const [payDate, setPayDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [payReceipt, setPayReceipt] = useState('');
+  const [payNotes, setPayNotes] = useState('');
+  const [submittingPayment, setSubmittingPayment] = useState(false);
+
+  // One-time activation / recovery code reveal banner (displayed once only!)
+  const [revealedCode, setRevealedCode] = useState<GeneratedCodePayload | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [busyStudentId, setBusyStudentId] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [overviewRes, studentsRes, paymentsRes] = await Promise.all([
+        authFetch('/api/admin/overview'),
+        authFetch('/api/admin/students'),
+        authFetch('/api/admin/payments'),
+      ]);
+
+      const overviewData = await overviewRes.json();
+      if (!overviewRes.ok) {
+        setError(overviewData.error || 'Unable to load administrator dashboard.');
+        return;
+      }
+
+      setOverview(overviewData);
+      if (overviewData.settings) {
+        const defaultAmt = String(overviewData.settings.class_dues_amount_ngn ?? 500);
+        setDuesAmount(defaultAmt);
+        setPayAmount(defaultAmt);
+        setSupportEmail(overviewData.settings.support_email || '');
+        setSupportOffice(overviewData.settings.support_office || '');
+      }
+
+      if (studentsRes.ok) {
+        const sData = await studentsRes.json();
+        setStudents(sData.students || []);
+      }
+
+      if (paymentsRes.ok) {
+        const pData = await paymentsRes.json();
+        setPayments(pData.payments || []);
+      }
+    } catch {
+      setError('Network error loading dashboard data.');
+    } finally {
+      setLoading(false);
+    }
+  }, [authFetch]);
+
+  useEffect(() => {
+    if (!user || user.role !== 'admin') {
+      onNavigate('admin-login');
+      return;
+    }
+    loadAll();
+  }, [user, loadAll, onNavigate]);
+
+  const filteredStudents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return students.filter((s) => {
+      if (paymentFilter !== 'ALL' && s.payment_status !== paymentFilter) return false;
+      if (!q) return true;
+      return (
+        s.first_name.toLowerCase().includes(q) ||
+        s.surname.toLowerCase().includes(q) ||
+        s.matric_number.toLowerCase().includes(q)
+      );
+    });
+  }, [students, searchQuery, paymentFilter]);
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    try {
+      const response = await authFetch('/api/admin/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          classDuesAmountNgn: Number(duesAmount),
+          supportEmail,
+          supportOffice,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Could not save settings', 'error', data.error);
+        return;
+      }
+      showToast('Portal settings updated', 'success');
+      await loadAll();
+    } catch {
+      showToast('Network error saving settings', 'error');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleAddStudent = async (e: FormEvent) => {
+    e.preventDefault();
+    setAddingStudent(true);
+    try {
+      const response = await authFetch('/api/admin/students', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          firstName: newFirstName,
+          surname: newSurname,
+          otherNames: newOtherNames,
+          matricNumber: newMatric,
+          department: 'Civil & Construction Engineering',
+          level: 100,
+          paymentStatus: newPaymentStatus,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Could not add student', 'error', data.error);
+        return;
+      }
+      showToast('Student added', 'success', `${data.student.matric_number} is now in the registry.`);
+      setNewFirstName('');
+      setNewSurname('');
+      setNewOtherNames('');
+      setNewMatric('');
+      setNewPaymentStatus('UNPAID');
+      await loadAll();
+    } catch {
+      showToast('Network error adding student', 'error');
+    } finally {
+      setAddingStudent(false);
+    }
+  };
+
+  const handleDownloadCsvTemplate = () => {
+    const csv = [
+      'first_name,surname,other_names,matric_number,department,level,payment_status',
+      'John,Doe,Michael,260403010002,Civil & Construction Engineering,100,UNPAID',
+      'Amina,Bello,,260403010003,Civil & Construction Engineering,100,UNPAID',
+    ].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'lasustech_cce_100l_students_template.csv';
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCsvFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      setCsvRows(parseCsvText(text));
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleConfirmCsvImport = async () => {
+    const validRows = csvRows.filter((r) => !r.error);
+    if (validRows.length === 0) {
+      showToast('No valid rows to import', 'error');
+      return;
+    }
+    setImportingCsv(true);
+    try {
+      const response = await authFetch('/api/admin/students/import-csv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: validRows,
+          confirmVerifiedPayments: confirmVerifiedCsvPayments,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Import failed', 'error', data.error);
+        return;
+      }
+      showToast(
+        'CSV import complete',
+        'success',
+        `Imported ${data.importedCount} student(s). Skipped ${data.skipped?.length || 0}.`,
+      );
+      setCsvRows([]);
+      setConfirmVerifiedCsvPayments(false);
+      await loadAll();
+    } catch {
+      showToast('Network error during CSV import', 'error');
+    } finally {
+      setImportingCsv(false);
+    }
+  };
+
+  const handleToggleSuspend = async (student: StudentRecord) => {
+    if (student.activation_status === 'NOT_ACTIVATED') return;
+    const nextStatus = student.activation_status === 'SUSPENDED' ? 'ACTIVATED' : 'SUSPENDED';
+    setBusyStudentId(student.id);
+    try {
+      const response = await authFetch(`/api/admin/students/${student.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activationStatus: nextStatus }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Update failed', 'error', data.error);
+        return;
+      }
+      showToast(
+        nextStatus === 'SUSPENDED' ? 'Account suspended' : 'Account reactivated',
+        'info',
+      );
+      await loadAll();
+    } finally {
+      setBusyStudentId(null);
+    }
+  };
+
+  const handleRecordPayment = async (decision: 'APPROVED' | 'REJECTED') => {
+    if (!selectedPaymentStudent) return;
+    setSubmittingPayment(true);
+    try {
+      const response = await authFetch(`/api/admin/students/${selectedPaymentStudent.id}/payments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amountNgn: Number(payAmount),
+          paymentDate: payDate,
+          receiptReference: payReceipt,
+          status: decision,
+          notes: payNotes,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Could not record payment', 'error', data.error);
+        return;
+      }
+      showToast(
+        decision === 'APPROVED' ? 'Class dues approved (PAID)' : 'Payment marked rejected',
+        decision === 'APPROVED' ? 'success' : 'info',
+      );
+      setSelectedPaymentStudent(null);
+      setPayReceipt('');
+      setPayNotes('');
+      await loadAll();
+    } finally {
+      setSubmittingPayment(false);
+    }
+  };
+
+  const handleGenerateActivationCode = async (studentId: string) => {
+    setBusyStudentId(studentId);
+    setCopiedCode(false);
+    try {
+      const response = await authFetch(`/api/admin/students/${studentId}/activation-code`, {
+        method: 'POST',
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Cannot generate code', 'error', data.error);
+        return;
+      }
+      setRevealedCode({
+        plaintextCode: data.plaintextCode,
+        expiresAt: data.expiresAt,
+        kind: 'ACTIVATION',
+        student: data.student,
+      });
+      showToast('Activation code generated', 'success', 'Copy and share it privately with the student.');
+      await loadAll();
+    } finally {
+      setBusyStudentId(null);
+    }
+  };
+
+  const handleRevokeActivationCode = async (studentId: string, replace: boolean) => {
+    setBusyStudentId(studentId);
+    setCopiedCode(false);
+    try {
+      const response = await authFetch(`/api/admin/students/${studentId}/activation-code/revoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ replace }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Action failed', 'error', data.error);
+        return;
+      }
+      if (replace && data.plaintextCode) {
+        setRevealedCode({
+          plaintextCode: data.plaintextCode,
+          expiresAt: data.expiresAt,
+          kind: 'ACTIVATION',
+          student: data.student,
+        });
+        showToast('Replacement activation code generated', 'success');
+      } else {
+        showToast('Unused activation code revoked', 'info');
+      }
+      await loadAll();
+    } finally {
+      setBusyStudentId(null);
+    }
+  };
+
+  const handleGenerateRecoveryCode = async (studentId: string) => {
+    setBusyStudentId(studentId);
+    setCopiedCode(false);
+    try {
+      const response = await authFetch(`/api/admin/students/${studentId}/recovery-code`, {
+        method: 'POST',
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        showToast('Cannot generate recovery code', 'error', data.error);
+        return;
+      }
+      setRevealedCode({
+        plaintextCode: data.plaintextCode,
+        expiresAt: data.expiresAt,
+        kind: 'RECOVERY',
+        student: data.student,
+      });
+      showToast('Password recovery code generated', 'success');
+    } finally {
+      setBusyStudentId(null);
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!revealedCode) return;
+    try {
+      await navigator.clipboard.writeText(revealedCode.plaintextCode);
+      setCopiedCode(true);
+      showToast('Activation code copied', 'success', revealedCode.plaintextCode);
+      window.setTimeout(() => setCopiedCode(false), 2500);
+    } catch {
+      showToast('Copy failed', 'error', 'Copy the code manually from the box.');
+    }
+  };
+
+  const handleLogout = async () => {
+    await signOut();
+    showToast('Signed out', 'info');
+    onNavigate('home');
+  };
+
+  if (!user || user.role !== 'admin') {
+    return null;
+  }
+
+  const navItems: { id: AdminSection; label: string; icon: typeof LayoutDashboard }[] = [
+    { id: 'overview', label: 'Overview & Audit Log', icon: LayoutDashboard },
+    { id: 'students', label: 'Students & CSV Import', icon: Users },
+    { id: 'payments', label: 'Dues & Activation Codes', icon: KeyRound },
+    { id: 'settings', label: 'Portal Settings', icon: Settings },
+    { id: 'roadmap', label: 'Phase 3–4 Modules', icon: Activity },
+  ];
+
+  return (
+    <div className="min-h-[calc(100vh-4rem)] bg-slate-50">
+      <div className="mx-auto flex max-w-7xl flex-col lg:flex-row">
+        {/* Desktop Sidebar */}
+        <aside className="hidden w-64 shrink-0 border-r border-slate-200 bg-white lg:block">
+          <div className="flex h-full flex-col justify-between p-5">
+            <div>
+              <p className="px-3 text-xs font-semibold text-[#A87E15]">Administrator Console</p>
+              <p className="mt-1 px-3 font-display text-base font-bold text-[#0B1F3A]">
+                {user.firstName} {user.surname}
+              </p>
+
+              <nav aria-label="Admin sidebar" className="mt-6 space-y-1">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = section === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setSection(item.id)}
+                      className={`flex h-10 w-full items-center gap-2.5 rounded-lg px-3 text-left text-sm font-medium transition-colors ${
+                        active ? 'bg-[#0B1F3A] text-white' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="mt-8 flex h-10 w-full items-center gap-2.5 rounded-lg border border-slate-200 px-3 text-sm font-medium text-slate-700 hover:bg-slate-100"
+            >
+              <LogOut className="h-4 w-4" />
+              Sign Out
+            </button>
+          </div>
+        </aside>
+
+        {/* Main Content Viewport */}
+        <main className="min-w-0 flex-1 p-4 sm:p-6 lg:p-8">
+          <div className="mb-6 flex items-center justify-between gap-4 border-b border-slate-200 pb-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">
+                LASUSTECH CCE · 100 Level Administration
+              </p>
+              <h1 className="font-display text-xl font-bold text-[#0B1F3A] sm:text-2xl">
+                {navItems.find((item) => item.id === section)?.label}
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-2 lg:hidden">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((prev) => !prev)}
+                className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700"
+              >
+                {sidebarOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+                Menu
+              </button>
+            </div>
+          </div>
+
+          {sidebarOpen && (
+            <div className="mb-6 rounded-xl border border-slate-200 bg-white p-3 lg:hidden">
+              <div className="flex flex-col gap-1">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setSection(item.id);
+                        setSidebarOpen(false);
+                      }}
+                      className={`flex h-11 items-center gap-2.5 rounded-lg px-3 text-left text-sm font-medium ${
+                        section === item.id
+                          ? 'bg-[#0B1F3A] text-white'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4" />
+                      {item.label}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="mt-1 flex h-11 items-center gap-2.5 rounded-lg px-3 text-left text-sm font-medium text-red-700 hover:bg-red-50"
+                >
+                  <LogOut className="h-4 w-4" />
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+              {error}
+            </div>
+          )}
+
+          {/* One-Time Newly Generated Activation/Recovery Code Panel */}
+          {revealedCode && (
+            <div className="mb-6 rounded-2xl border border-[#C59B27] bg-[#FBF5E3] p-5 sm:p-6">
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-[#A87E15]">
+                    {revealedCode.kind === 'RECOVERY'
+                      ? 'Single-Use Password Recovery Code (Shown Once)'
+                      : 'Single-Use Student Activation Code (Shown Once)'}
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-[#0B1F3A]">
+                    {revealedCode.student.firstName} {revealedCode.student.surname} ·{' '}
+                    <span className="font-mono">{revealedCode.student.matricNumber}</span>
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                    Only a secure hash is saved in PostgreSQL. Copy this code now and share it
+                    privately with the student. Expires{' '}
+                    {new Date(revealedCode.expiresAt).toLocaleDateString('en-NG', {
+                      year: 'numeric',
+                      month: 'short',
+                      day: 'numeric',
+                    })}
+                    .
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setRevealedCode(null)}
+                  aria-label="Close code display"
+                  className="self-end rounded-lg p-1.5 text-slate-600 hover:bg-white/60 sm:self-start"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <div className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 font-mono text-xl font-bold tracking-wider text-[#0B1F3A] tabular-nums">
+                  {revealedCode.plaintextCode}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  className="inline-flex h-11 items-center gap-2 rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53]"
+                >
+                  {copiedCode ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                  {copiedCode ? 'Copied' : 'Copy Code'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {section === 'overview' && (
+            <div className="space-y-8">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                {[
+                  { label: 'Total Registered Students', value: overview?.stats.totalStudents ?? 0 },
+                  { label: 'Activated Accounts', value: overview?.stats.activatedAccounts ?? 0 },
+                  { label: 'Paid Students', value: overview?.stats.paidStudents ?? 0 },
+                  { label: 'Unpaid Students', value: overview?.stats.unpaidStudents ?? 0 },
+                  { label: 'Uploaded Materials', value: overview?.stats.uploadedMaterials ?? 0 },
+                  { label: 'Total Announcements', value: overview?.stats.totalAnnouncements ?? 0 },
+                ].map((stat) => (
+                  <div key={stat.label} className="rounded-xl border border-slate-200 bg-white p-5">
+                    <p className="text-xs font-medium text-slate-500">{stat.label}</p>
+                    <p className="mt-2 font-display text-3xl font-bold text-[#0B1F3A] tabular-nums">
+                      {loading ? '—' : stat.value}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="border-b border-slate-200 px-5 py-4">
+                  <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
+                    Recent Administrator Audit Log
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Tracks logins, student imports, dues approvals, and activation code actions.
+                  </p>
+                </div>
+
+                {loading ? (
+                  <div className="p-6 text-sm text-slate-500">Loading audit records...</div>
+                ) : !overview || overview.auditLogs.length === 0 ? (
+                  <div className="p-6 text-sm text-slate-500">No audit records logged yet.</div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="px-5 py-3">Action</th>
+                          <th className="px-5 py-3">Target</th>
+                          <th className="px-5 py-3">Timestamp</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {overview.auditLogs.map((log) => (
+                          <tr key={log.id} className="hover:bg-slate-50/70">
+                            <td className="px-5 py-3 font-mono text-xs font-medium text-[#0B1F3A]">
+                              {log.action}
+                            </td>
+                            <td className="px-5 py-3 text-xs text-slate-600">{log.target_type}</td>
+                            <td className="px-5 py-3 text-xs text-slate-500 tabular-nums">
+                              {new Date(log.created_at).toLocaleString('en-NG')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {section === 'students' && (
+            <div className="space-y-6">
+              {/* Individual Add + CSV Import */}
+              <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+                <section className="rounded-xl border border-slate-200 bg-white p-6">
+                  <div className="flex items-center gap-2 text-[#0B1F3A]">
+                    <UserPlus className="h-5 w-5 text-[#A87E15]" />
+                    <h2 className="font-display text-base font-semibold">Add Student Individually</h2>
+                  </div>
+                  <form onSubmit={handleAddStudent} className="mt-4 space-y-3.5">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label htmlFor="add-fn" className="block text-xs font-semibold text-slate-700">
+                          First Name
+                        </label>
+                        <input
+                          id="add-fn"
+                          type="text"
+                          required
+                          value={newFirstName}
+                          onChange={(e) => setNewFirstName(e.target.value)}
+                          placeholder="John"
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-[#0B1F3A] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="add-sn" className="block text-xs font-semibold text-slate-700">
+                          Surname
+                        </label>
+                        <input
+                          id="add-sn"
+                          type="text"
+                          required
+                          value={newSurname}
+                          onChange={(e) => setNewSurname(e.target.value)}
+                          placeholder="Doe"
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-[#0B1F3A] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label htmlFor="add-other" className="block text-xs font-semibold text-slate-700">
+                          Other Names (Optional)
+                        </label>
+                        <input
+                          id="add-other"
+                          type="text"
+                          value={newOtherNames}
+                          onChange={(e) => setNewOtherNames(e.target.value)}
+                          placeholder="Middle / other names"
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-[#0B1F3A] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="add-mat" className="block text-xs font-semibold text-slate-700">
+                          12-Digit Matriculation Number
+                        </label>
+                        <input
+                          id="add-mat"
+                          type="text"
+                          inputMode="numeric"
+                          required
+                          pattern="^260403010\d{3}$"
+                          value={newMatric}
+                          onChange={(e) => setNewMatric(e.target.value)}
+                          placeholder="260403010002"
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 font-mono text-sm focus:border-[#0B1F3A] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="add-pay" className="block text-xs font-semibold text-slate-700">
+                        Initial Payment Status
+                      </label>
+                      <select
+                        id="add-pay"
+                        value={newPaymentStatus}
+                        onChange={(e) => setNewPaymentStatus(e.target.value as 'UNPAID' | 'PAID')}
+                        className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm focus:border-[#0B1F3A] focus:outline-none"
+                      >
+                        <option value="UNPAID">UNPAID</option>
+                        <option value="PAID">PAID (Verified)</option>
+                      </select>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={addingStudent}
+                      className="inline-flex h-10 items-center justify-center rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                    >
+                      {addingStudent ? 'Adding...' : 'Add Student Record'}
+                    </button>
+                  </form>
+                </section>
+
+                <section className="rounded-xl border border-slate-200 bg-white p-6">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-[#0B1F3A]">
+                      <Upload className="h-5 w-5 text-[#A87E15]" />
+                      <h2 className="font-display text-base font-semibold">CSV Student Import</h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadCsvTemplate}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download Template
+                    </button>
+                  </div>
+                  <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                    Columns: <code>first_name,surname,other_names,matric_number,department,level,payment_status</code>
+                    <br />
+                    Matric numbers must be 12 digits beginning with <code>260403010</code>.
+                  </p>
+
+                  <label className="mt-4 flex cursor-pointer items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-sm font-medium text-slate-700 hover:bg-slate-100">
+                    <span>Choose CSV file to preview</span>
+                    <input type="file" accept=".csv,text/csv" onChange={handleCsvFileChange} className="sr-only" />
+                  </label>
+
+                  {csvRows.length > 0 && (
+                    <div className="mt-4 space-y-3">
+                      <p className="text-xs font-semibold text-[#0B1F3A]">
+                        Preview: {csvRows.length} row(s) · {csvRows.filter((r) => !r.error).length} valid
+                      </p>
+                      <div className="max-h-40 overflow-auto rounded-lg border border-slate-200 text-xs">
+                        <table className="w-full text-left">
+                          <thead className="bg-slate-50 font-semibold text-slate-600">
+                            <tr>
+                              <th className="px-3 py-2">Matric</th>
+                              <th className="px-3 py-2">Name</th>
+                              <th className="px-3 py-2">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {csvRows.map((row, idx) => (
+                              <tr key={`${row.matric_number}-${idx}`}>
+                                <td className="px-3 py-1.5 font-mono">{row.matric_number || '—'}</td>
+                                <td className="px-3 py-1.5">
+                                  {row.first_name} {row.surname}
+                                </td>
+                                <td className={`px-3 py-1.5 ${row.error ? 'text-red-700' : 'text-emerald-700'}`}>
+                                  {row.error || row.payment_status}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <label className="flex items-start gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={confirmVerifiedCsvPayments}
+                          onChange={(e) => setConfirmVerifiedCsvPayments(e.target.checked)}
+                          className="mt-0.5 rounded border-slate-300"
+                        />
+                        <span>
+                          I have verified receipts for rows marked <code>PAID</code> (unchecked rows
+                          default to <code>UNPAID</code>).
+                        </span>
+                      </label>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleConfirmCsvImport}
+                          disabled={importingCsv}
+                          className="inline-flex h-9 items-center rounded-lg bg-[#0B1F3A] px-3.5 text-xs font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                        >
+                          {importingCsv ? 'Importing...' : 'Confirm Import'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCsvRows([])}
+                          className="inline-flex h-9 items-center rounded-lg border border-slate-300 px-3 text-xs font-medium text-slate-700"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              {/* Search, Filter & Registry Table */}
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="flex flex-col gap-3 border-b border-slate-200 p-5 sm:flex-row sm:items-center sm:justify-between">
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search by name or matriculation number..."
+                    className="h-10 w-full max-w-sm rounded-lg border border-slate-300 px-3.5 text-sm focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                    {(['ALL', 'PAID', 'UNPAID', 'REJECTED'] as const).map((status) => (
+                      <button
+                        key={status}
+                        type="button"
+                        onClick={() => setPaymentFilter(status)}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                          paymentFilter === status
+                            ? 'bg-white text-[#0B1F3A] shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {status}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredStudents.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-slate-500">
+                    No matching student records found. Add a student or upload a CSV above.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="px-5 py-3">Matric Number</th>
+                          <th className="px-5 py-3">Full Name</th>
+                          <th className="px-5 py-3">Dues Status</th>
+                          <th className="px-5 py-3">Account</th>
+                          <th className="px-5 py-3 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredStudents.map((s) => (
+                          <tr key={s.id} className="hover:bg-slate-50/70">
+                            <td className="px-5 py-3 font-mono text-xs font-semibold text-[#0B1F3A]">
+                              {s.matric_number}
+                            </td>
+                            <td className="px-5 py-3 text-sm text-slate-800">
+                              {s.first_name} {s.other_names ? `${s.other_names} ` : ''}{s.surname}
+                            </td>
+                            <td
+                              className={`px-5 py-3 text-xs font-semibold ${
+                                s.payment_status === 'PAID'
+                                  ? 'text-emerald-700'
+                                  : s.payment_status === 'REJECTED'
+                                    ? 'text-red-700'
+                                    : 'text-amber-700'
+                              }`}
+                            >
+                              {s.payment_status}
+                            </td>
+                            <td className="px-5 py-3 text-xs text-slate-600">
+                              {s.activation_status}
+                            </td>
+                            <td className="px-5 py-3 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                {s.activation_status !== 'NOT_ACTIVATED' && (
+                                  <button
+                                    type="button"
+                                    disabled={busyStudentId === s.id}
+                                    onClick={() => handleToggleSuspend(s)}
+                                    className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                  >
+                                    <Ban className="h-3.5 w-3.5" />
+                                    {s.activation_status === 'SUSPENDED' ? 'Reactivate' : 'Suspend'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedPaymentStudent(s);
+                                    setSection('payments');
+                                  }}
+                                  className="inline-flex h-8 items-center rounded-md bg-[#0B1F3A] px-2.5 text-xs font-semibold text-white hover:bg-[#132E53]"
+                                >
+                                  Manage Dues &amp; Code
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {section === 'payments' && (
+            <div className="space-y-6">
+              {/* Record Payment Drawer/Panel */}
+              {selectedPaymentStudent && (
+                <section className="rounded-xl border border-slate-200 bg-white p-6">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-semibold text-[#A87E15]">
+                        Approve or Reject Class Dues Payment
+                      </p>
+                      <h2 className="mt-1 font-display text-lg font-semibold text-[#0B1F3A]">
+                        {selectedPaymentStudent.first_name} {selectedPaymentStudent.surname} ·{' '}
+                        <span className="font-mono">{selectedPaymentStudent.matric_number}</span>
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPaymentStudent(null)}
+                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Amount (NGN)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={payAmount}
+                        onChange={(e) => setPayAmount(e.target.value)}
+                        className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Payment Date
+                      </label>
+                      <input
+                        type="date"
+                        value={payDate}
+                        onChange={(e) => setPayDate(e.target.value)}
+                        className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Receipt Reference
+                      </label>
+                      <input
+                        type="text"
+                        value={payReceipt}
+                        onChange={(e) => setPayReceipt(e.target.value)}
+                        placeholder="e.g. RCP-2026-041"
+                        className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-3">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Notes (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={payNotes}
+                      onChange={(e) => setPayNotes(e.target.value)}
+                      placeholder="Verified physical receipt at CCE 100L desk"
+                      className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm"
+                    />
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={submittingPayment}
+                      onClick={() => handleRecordPayment('APPROVED')}
+                      className="inline-flex h-10 items-center rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                    >
+                      Approve Payment (Mark PAID)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingPayment}
+                      onClick={() => handleRecordPayment('REJECTED')}
+                      className="inline-flex h-10 items-center rounded-lg border border-red-300 bg-white px-4 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                    >
+                      Reject Submission
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {/* Dues & Activation Code Control Table */}
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="border-b border-slate-200 px-5 py-4">
+                  <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
+                    Student Dues &amp; Single-Use Activation Codes (CCE-XXXX-XXX)
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    Activation codes can only be generated after class dues are approved as PAID.
+                    Codes expire in 30 days and are displayed only once.
+                  </p>
+                </div>
+
+                {students.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-slate-500">
+                    No students registered yet. Add students under Students &amp; CSV Import.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="px-5 py-3">Student</th>
+                          <th className="px-5 py-3">Dues</th>
+                          <th className="px-5 py-3">Code Status</th>
+                          <th className="px-5 py-3 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {students.map((s) => {
+                          const codeInfo = s.activationCodeStatus;
+                          const hasActiveCode = codeInfo?.status === 'ACTIVE';
+
+                          return (
+                            <tr key={s.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3">
+                                <p className="font-medium text-slate-900">
+                                  {s.first_name} {s.surname}
+                                </p>
+                                <p className="font-mono text-xs text-slate-500">{s.matric_number}</p>
+                              </td>
+                              <td
+                                className={`px-5 py-3 text-xs font-semibold ${
+                                  s.payment_status === 'PAID' ? 'text-emerald-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {s.payment_status}
+                              </td>
+                              <td className="px-5 py-3 text-xs text-slate-600">
+                                {s.activation_status === 'ACTIVATED' ? (
+                                  <span className="font-semibold text-emerald-700">
+                                    Account Activated
+                                  </span>
+                                ) : !codeInfo ? (
+                                  <span>No code issued</span>
+                                ) : (
+                                  <span>
+                                    {codeInfo.status} · Exp{' '}
+                                    {new Date(codeInfo.expires_at).toLocaleDateString('en-NG')}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-5 py-3 text-right">
+                                <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedPaymentStudent(s)}
+                                    className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                  >
+                                    <CreditCard className="h-3.5 w-3.5" />
+                                    Record Dues
+                                  </button>
+
+                                  {s.activation_status === 'ACTIVATED' ? (
+                                    <button
+                                      type="button"
+                                      disabled={busyStudentId === s.id}
+                                      onClick={() => handleGenerateRecoveryCode(s.id)}
+                                      className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-[#0B1F3A] hover:bg-slate-50"
+                                    >
+                                      <KeyRound className="h-3.5 w-3.5" />
+                                      Recovery Code
+                                    </button>
+                                  ) : s.payment_status !== 'PAID' ? (
+                                    <span className="text-xs text-slate-400">
+                                      Approve dues first
+                                    </span>
+                                  ) : hasActiveCode ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busyStudentId === s.id}
+                                        onClick={() => handleRevokeActivationCode(s.id, false)}
+                                        className="inline-flex h-8 items-center gap-1 rounded-md border border-red-300 bg-white px-2.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                                      >
+                                        Revoke
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyStudentId === s.id}
+                                        onClick={() => handleRevokeActivationCode(s.id, true)}
+                                        className="inline-flex h-8 items-center gap-1 rounded-md bg-[#0B1F3A] px-2.5 text-xs font-semibold text-white hover:bg-[#132E53]"
+                                      >
+                                        <RefreshCw className="h-3.5 w-3.5" />
+                                        Revoke &amp; Replace
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busyStudentId === s.id}
+                                      onClick={() => handleGenerateActivationCode(s.id)}
+                                      className="inline-flex h-8 items-center gap-1 rounded-md bg-[#0B1F3A] px-2.5 text-xs font-semibold text-white hover:bg-[#132E53]"
+                                    >
+                                      <KeyRound className="h-3.5 w-3.5" />
+                                      Generate Code
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              {/* Payment History */}
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="border-b border-slate-200 px-5 py-4">
+                  <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
+                    Payment History
+                  </h2>
+                </div>
+                {payments.length === 0 ? (
+                  <div className="p-6 text-sm text-slate-500">No payments recorded yet.</div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                        <tr>
+                          <th className="px-5 py-3">Student</th>
+                          <th className="px-5 py-3">Amount</th>
+                          <th className="px-5 py-3">Receipt Ref</th>
+                          <th className="px-5 py-3">Date</th>
+                          <th className="px-5 py-3">Decision</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {payments.map((p) => (
+                          <tr key={p.id}>
+                            <td className="px-5 py-3 text-xs">
+                              <span className="font-medium text-slate-900">
+                                {p.students?.first_name} {p.students?.surname}
+                              </span>{' '}
+                              <span className="font-mono text-slate-500">
+                                ({p.students?.matric_number})
+                              </span>
+                            </td>
+                            <td className="px-5 py-3 font-mono text-xs tabular-nums">
+                              ₦{p.amount_ngn.toLocaleString('en-NG')}
+                            </td>
+                            <td className="px-5 py-3 font-mono text-xs text-slate-700">
+                              {p.receipt_reference}
+                            </td>
+                            <td className="px-5 py-3 text-xs text-slate-600 tabular-nums">
+                              {p.payment_date}
+                            </td>
+                            <td
+                              className={`px-5 py-3 text-xs font-semibold ${
+                                p.status === 'APPROVED' ? 'text-emerald-700' : 'text-red-700'
+                              }`}
+                            >
+                              {p.status}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {section === 'settings' && (
+            <section className="max-w-2xl rounded-xl border border-slate-200 bg-white p-6">
+              <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
+                Departmental Class Dues &amp; Support Contact
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Configure the expected 100-level class dues amount (default ₦500) and support desk
+                details shown on the public homepage.
+              </p>
+
+              <form onSubmit={handleSaveSettings} className="mt-6 space-y-4">
+                <div>
+                  <label
+                    htmlFor="class-dues-amount"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Class Dues Amount (NGN)
+                  </label>
+                  <input
+                    id="class-dues-amount"
+                    type="number"
+                    min={0}
+                    required
+                    value={duesAmount}
+                    onChange={(e) => setDuesAmount(e.target.value)}
+                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 tabular-nums focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="support-email"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Support Email Address
+                  </label>
+                  <input
+                    id="support-email"
+                    type="email"
+                    required
+                    value={supportEmail}
+                    onChange={(e) => setSupportEmail(e.target.value)}
+                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="support-office"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    In-Person Support Desk Location
+                  </label>
+                  <input
+                    id="support-office"
+                    type="text"
+                    required
+                    value={supportOffice}
+                    onChange={(e) => setSupportOffice(e.target.value)}
+                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="inline-flex h-11 items-center justify-center rounded-lg bg-[#0B1F3A] px-5 text-sm font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                >
+                  {savingSettings ? 'Saving...' : 'Save Settings'}
+                </button>
+              </form>
+            </section>
+          )}
+
+          {section === 'roadmap' && (
+            <section className="grid grid-cols-1 gap-5 md:grid-cols-2">
+              {[
+                {
+                  phase: 'Phase 3',
+                  title: 'Announcements & Read Receipts',
+                  icon: Megaphone,
+                  summary:
+                    'Publish pinned notices, timetable changes, and practical reminders with student read tracking.',
+                },
+                {
+                  phase: 'Phase 3',
+                  title: 'Lecture & Practical Timetables',
+                  icon: Calendar,
+                  summary:
+                    'Manage weekly lecture slots, practical lab schedules, lecturers, and venue assignments.',
+                },
+                {
+                  phase: 'Phase 4',
+                  title: 'Course Materials & Past Questions',
+                  icon: BookOpen,
+                  summary:
+                    'Upload protected PDFs and lecture notes grouped under CEE 101, PHY 107, COS 101, and MTH 101.',
+                },
+                {
+                  phase: 'Phase 4',
+                  title: 'Departmental Media Centre',
+                  icon: Activity,
+                  summary:
+                    'Share verified departmental event photos, posters, and orientation videos via private storage.',
+                },
+              ].map((item) => {
+                const Icon = item.icon;
+                return (
+                  <div key={item.title} className="rounded-xl border border-slate-200 bg-white p-6">
+                    <div className="flex items-center justify-between">
+                      <Icon className="h-5 w-5 text-[#A87E15]" />
+                      <span className="text-xs font-semibold text-slate-500">{item.phase}</span>
+                    </div>
+                    <h3 className="mt-3 font-display text-base font-semibold text-[#0B1F3A]">
+                      {item.title}
+                    </h3>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600">{item.summary}</p>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,473 @@
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Copy,
+  Database,
+  RefreshCw,
+  ShieldCheck,
+  UserPlus,
+  XCircle,
+} from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { useToast } from '../context/ToastContext.tsx';
+import type { PortalRoute, SetupStatus } from '../types/portal.ts';
+import { readApiResponse } from '../utils/api.ts';
+
+interface SetupWizardPageProps {
+  setupStatus: SetupStatus | null;
+  onRefreshStatus: () => Promise<void>;
+  onNavigate: (route: PortalRoute) => void;
+}
+
+export function SetupWizardPage({
+  setupStatus,
+  onRefreshStatus,
+  onNavigate,
+}: SetupWizardPageProps) {
+  const { showToast } = useToast();
+  const [checking, setChecking] = useState(false);
+  const [sqlContent, setSqlContent] = useState<string>('');
+  const [upgradeSqlContent, setUpgradeSqlContent] = useState<string>('');
+  const [showSql, setShowSql] = useState(false);
+
+  const [username, setUsername] = useState('');
+  const [matricNumber, setMatricNumber] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [surname, setSurname] = useState('');
+  const [adminActivationCode, setAdminActivationCode] = useState('');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [bootstrapKey, setBootstrapKey] = useState('');
+  const [creatingAdmin, setCreatingAdmin] = useState(false);
+  const [adminError, setAdminError] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetch('/api/setup/migration-sql')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.sql) {
+          setSqlContent(data.sql);
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/setup/migration-sql?file=003')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.sql) {
+          setUpgradeSqlContent(data.sql);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleTestConnection = async () => {
+    setChecking(true);
+    try {
+      await onRefreshStatus();
+      showToast('Connection check completed', 'info');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleCopySql = async (text: string, label: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`${label} copied`, 'success', 'Paste this into your Supabase SQL Editor and click Run.');
+    } catch {
+      showToast('Copy failed', 'error', 'Select the SQL text below and copy it manually.');
+    }
+  };
+
+  const handleCreateFirstAdmin = async (e: FormEvent) => {
+    e.preventDefault();
+    setAdminError(null);
+    setCreatingAdmin(true);
+
+    try {
+      const response = await fetch('/api/setup/bootstrap-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username,
+          matricNumber,
+          firstName,
+          surname,
+          adminActivationCode,
+          recoveryEmail,
+          bootstrapKey,
+        }),
+      });
+
+      const parsed = await readApiResponse<{ message?: string }>(response);
+      if (!parsed.ok) {
+        setAdminError(parsed.error || 'Could not create administrator account.');
+        return;
+      }
+
+      showToast(
+        'Administrator account created',
+        'success',
+        'Sign in via Administrator Login with your username, matric number, surname, and admin activation code.',
+      );
+      await onRefreshStatus();
+      onNavigate('admin-login');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setAdminError(
+        `Could not reach the backend server (${detail}). Click "Test Connection" above and retry.`,
+      );
+    } finally {
+      setCreatingAdmin(false);
+    }
+  };
+
+  const envOk = Boolean(setupStatus?.env.isConfigured);
+  const connected = Boolean(setupStatus?.connected);
+  const schemaReady = Boolean(setupStatus?.schemaReady);
+  const needsUpgrade = Boolean(setupStatus?.needsUpgradeMigration);
+  const hasAdmin = Boolean(setupStatus?.hasAdmin);
+
+  return (
+    <main className="min-h-[calc(100vh-4rem)] bg-slate-50 py-10">
+      <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
+        <button
+          type="button"
+          onClick={() => onNavigate('home')}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#0B1F3A]"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back to Homepage
+        </button>
+
+        <div className="mt-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="text-sm font-medium text-[#A87E15]">Phase 1 Environment Setup</p>
+            <h1 className="mt-1 font-display text-2xl font-bold text-[#0B1F3A] sm:text-3xl">
+              Supabase &amp; Administrator Setup Checklist
+            </h1>
+            <p className="mt-1.5 text-sm text-slate-600">
+              Follow these three steps in order. Every check tests your live Supabase project.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleTestConnection}
+            disabled={checking}
+            className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-[#0B1F3A] hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`} />
+            {checking ? 'Testing...' : 'Test Connection'}
+          </button>
+        </div>
+
+        <div className="mt-8 space-y-6">
+          {/* Step 1: Environment Variables */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                {envOk && connected ? (
+                  <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-700" />
+                ) : (
+                  <XCircle className="mt-0.5 h-6 w-6 shrink-0 text-amber-600" />
+                )}
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
+                    Step 1. Connect your Supabase Project Keys
+                  </h2>
+                  <p className="mt-1 text-sm text-slate-600">
+                    In your Supabase Dashboard, go to <strong>Project Settings → API Keys</strong>{' '}
+                    and add these secret environment variables in Settings → Secrets:
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
+                {envOk && connected ? 'Connected' : 'Pending'}
+              </span>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {[
+                { name: 'SUPABASE_URL', ok: setupStatus?.env.supabaseUrlPresent },
+                { name: 'SUPABASE_PUBLISHABLE_KEY', ok: setupStatus?.env.supabaseAnonKeyPresent },
+                { name: 'SUPABASE_SECRET_KEY', ok: setupStatus?.env.supabaseServiceRolePresent },
+              ].map((item) => (
+                <div
+                  key={item.name}
+                  className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5"
+                >
+                  <span className="font-mono text-xs font-medium text-slate-800">{item.name}</span>
+                  <span
+                    className={`text-xs font-semibold ${
+                      item.ok ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {item.ok ? 'Set' : 'Missing'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <p className="mt-3 text-xs text-slate-500">
+              Also recommended in Secrets: <code>CODE_PEPPER</code>, <code>PORTAL_AUTH_DOMAIN</code>
+              , <code>ADMIN_BOOTSTRAP_KEY</code>, and <code>ADMIN_ACTIVATION_CODE</code>.
+            </p>
+          </section>
+
+          {/* Step 2: SQL Migration */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                {schemaReady ? (
+                  <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-700" />
+                ) : (
+                  <Database className="mt-0.5 h-6 w-6 shrink-0 text-[#0B1F3A]" />
+                )}
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
+                    Step 2. Create Database Tables &amp; Security Rules
+                  </h2>
+                  <p className="mt-1 text-sm text-slate-600">
+                    {needsUpgrade
+                      ? 'Your initial tables exist, but migration 003_matric_and_admin_auth.sql needs to be run in Supabase SQL Editor.'
+                      : 'Open your Supabase Dashboard → SQL Editor → New Query, paste the migration script below, and click Run.'}
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
+                {schemaReady ? 'Tables Ready' : needsUpgrade ? 'Upgrade Needed' : 'Not Run Yet'}
+              </span>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => handleCopySql(sqlContent, 'Full SQL migration')}
+                disabled={!sqlContent}
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B1F3A] px-4 text-xs font-semibold text-white hover:bg-[#132E53] disabled:opacity-50"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                Copy Full SQL Migration (001)
+              </button>
+              {upgradeSqlContent && (
+                <button
+                  type="button"
+                  onClick={() => handleCopySql(upgradeSqlContent, 'Upgrade SQL (003)')}
+                  className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#0B1F3A] bg-white px-4 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy Upgrade SQL (003)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSql((prev) => !prev)}
+                className="inline-flex h-10 items-center rounded-lg border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {showSql ? 'Hide SQL Script' : 'Inspect SQL Script'}
+              </button>
+            </div>
+
+            {showSql && sqlContent && (
+              <pre className="mt-4 max-h-80 overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">
+                {needsUpgrade && upgradeSqlContent ? upgradeSqlContent : sqlContent}
+              </pre>
+            )}
+          </section>
+
+          {/* Step 3: First Administrator Creation */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                {hasAdmin ? (
+                  <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-700" />
+                ) : (
+                  <UserPlus className="mt-0.5 h-6 w-6 shrink-0 text-[#0B1F3A]" />
+                )}
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
+                    Step 3. Provision the First Administrator Account
+                  </h2>
+                  <p className="mt-1 text-sm text-slate-600">
+                    {hasAdmin
+                      ? 'An administrator account already exists. One-time bootstrap is permanently locked.'
+                      : 'Assign the administrator role securely in the database. The administrator activation code is stored as a secure server hash.'}
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
+                {hasAdmin ? 'Configured' : 'Waiting'}
+              </span>
+            </div>
+
+            {hasAdmin ? (
+              <div className="mt-5">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('admin-login')}
+                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53]"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  Go to Administrator Login
+                </button>
+              </div>
+            ) : !connected || !schemaReady ? (
+              <p className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+                Complete Steps 1 and 2, then click <strong>Test Connection</strong> above to unlock
+                first-administrator provisioning.
+              </p>
+            ) : (
+              <form onSubmit={handleCreateFirstAdmin} className="mt-5 space-y-4">
+                {adminError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+                  >
+                    {adminError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="setup-username"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Administrator Username
+                    </label>
+                    <input
+                      id="setup-username"
+                      type="text"
+                      required
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="Oluwafemi"
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="setup-matric"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      12-Digit Matriculation Number
+                    </label>
+                    <input
+                      id="setup-matric"
+                      type="text"
+                      required
+                      pattern="^260403010\d{3}$"
+                      value={matricNumber}
+                      onChange={(e) => setMatricNumber(e.target.value)}
+                      placeholder="260403010001"
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="setup-first-name"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      First Name
+                    </label>
+                    <input
+                      id="setup-first-name"
+                      type="text"
+                      required
+                      value={firstName}
+                      onChange={(e) => setFirstName(e.target.value)}
+                      placeholder="Ayomide"
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="setup-surname"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Surname
+                    </label>
+                    <input
+                      id="setup-surname"
+                      type="text"
+                      required
+                      value={surname}
+                      onChange={(e) => setSurname(e.target.value)}
+                      placeholder="OLUWAFEMI"
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="setup-admin-code"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Administrator Activation Code (minimum 12 characters, private)
+                  </label>
+                  <input
+                    id="setup-admin-code"
+                    type="password"
+                    required
+                    minLength={12}
+                    value={adminActivationCode}
+                    onChange={(e) => setAdminActivationCode(e.target.value)}
+                    placeholder="Enter your private administrator activation code"
+                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="setup-email" className="block text-xs font-semibold text-slate-700">
+                    Optional Contact Email
+                  </label>
+                  <input
+                    id="setup-email"
+                    type="email"
+                    value={recoveryEmail}
+                    onChange={(e) => setRecoveryEmail(e.target.value)}
+                    placeholder="Optional: admin@example.com"
+                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                </div>
+
+                {setupStatus?.env.bootstrapKeyRequired && (
+                  <div>
+                    <label
+                      htmlFor="setup-bootstrap-key"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Bootstrap Setup Key (ADMIN_BOOTSTRAP_KEY — separate from Admin Code)
+                    </label>
+                    <input
+                      id="setup-bootstrap-key"
+                      type="password"
+                      required
+                      value={bootstrapKey}
+                      onChange={(e) => setBootstrapKey(e.target.value)}
+                      placeholder="Enter your configured ADMIN_BOOTSTRAP_KEY"
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={creatingAdmin}
+                  className="inline-flex h-11 items-center justify-center rounded-lg bg-[#0B1F3A] px-5 text-sm font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                >
+                  {creatingAdmin ? 'Provisioning Administrator...' : 'Create First Administrator'}
+                </button>
+              </form>
+            )}
+          </section>
+        </div>
+      </div>
+    </main>
+  );
+}

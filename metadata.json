@@ -1,0 +1,8 @@
+{
+  "name": "LASUSTECH CCE Student Portal",
+  "description": "Student-run academic portal for 100 Level Civil & Construction Engineering students at Lagos State University of Science and Technology (LASUSTECH).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
