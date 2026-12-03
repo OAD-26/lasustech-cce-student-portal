@@ -14,6 +14,7 @@ import {
   Menu,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Upload,
   UserPlus,
   Users,
@@ -543,6 +544,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('admin-setup')}
+                  className="flex h-10 w-full items-center gap-2.5 rounded-lg px-3 text-left text-sm font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  <ShieldCheck className="h-4 w-4 shrink-0" />
+                  <span className="truncate">Environment &amp; Setup</span>
+                </button>
               </nav>
             </div>
 
@@ -605,6 +614,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarOpen(false);
+                    onNavigate('admin-setup');
+                  }}
+                  className="flex h-11 items-center gap-2.5 rounded-lg px-3 text-left text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  Environment &amp; Setup
+                </button>
                 <button
                   type="button"
                   onClick={handleLogout}

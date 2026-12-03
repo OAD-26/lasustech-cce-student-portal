@@ -16,6 +16,7 @@ export interface EnvStatus {
   isConfigured: boolean;
   missingVars: string[];
   bootstrapKeyRequired: boolean;
+  runtimeSource: string;
 }
 
 function sanitizeAuthDomain(raw: string): string {
@@ -29,9 +30,17 @@ function sanitizeAuthDomain(raw: string): string {
 }
 
 export function getEnvConfig() {
+  const supabaseUrl = (
+    process.env.SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
+  ).trim();
+
   const supabaseAnonKey = (
     process.env.SUPABASE_ANON_KEY ||
     process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
     ''
   ).trim();
 
@@ -50,7 +59,7 @@ export function getEnvConfig() {
   return {
     port: Number(process.env.PORT || 3000),
     nodeEnv: process.env.NODE_ENV || 'development',
-    supabaseUrl: (process.env.SUPABASE_URL || '').trim(),
+    supabaseUrl,
     supabaseAnonKey,
     supabaseServiceRoleKey,
     activationCodePepper: configuredPepper || ephemeralPepper,
@@ -71,6 +80,10 @@ export function getEnvStatus(): EnvStatus {
     missingVars.push('SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY)');
   }
 
+  const runtimeSource = process.env.VERCEL
+    ? 'Vercel Serverless Environment Variables (process.env)'
+    : 'Node.js Backend Environment (process.env)';
+
   return {
     supabaseUrlPresent: Boolean(cfg.supabaseUrl),
     supabaseAnonKeyPresent: Boolean(cfg.supabaseAnonKey),
@@ -80,5 +93,6 @@ export function getEnvStatus(): EnvStatus {
     isConfigured: missingVars.length === 0,
     missingVars,
     bootstrapKeyRequired: Boolean(cfg.adminBootstrapKey),
+    runtimeSource,
   };
 }

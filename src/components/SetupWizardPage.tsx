@@ -8,24 +8,23 @@ import {
   UserPlus,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type { PortalRoute, SetupStatus } from '../types/portal.ts';
 import { readApiResponse } from '../utils/api.ts';
 
 interface SetupWizardPageProps {
-  setupStatus: SetupStatus | null;
-  onRefreshStatus: () => Promise<void>;
   onNavigate: (route: PortalRoute) => void;
 }
 
-export function SetupWizardPage({
-  setupStatus,
-  onRefreshStatus,
-  onNavigate,
-}: SetupWizardPageProps) {
+export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
+  const { user, authFetch } = useAuth();
   const { showToast } = useToast();
-  const [checking, setChecking] = useState(false);
+
+  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(true);
   const [sqlContent, setSqlContent] = useState<string>('');
   const [upgradeSqlContent, setUpgradeSqlContent] = useState<string>('');
   const [showSql, setShowSql] = useState(false);
@@ -40,41 +39,69 @@ export function SetupWizardPage({
   const [creatingAdmin, setCreatingAdmin] = useState(false);
   const [adminError, setAdminError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetch('/api/setup/migration-sql')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.sql) {
-          setSqlContent(data.sql);
-        }
-      })
-      .catch(() => {});
+  const loadProtectedSetup = useCallback(async () => {
+    if (!user || user.role !== 'admin') {
+      return;
+    }
 
-    fetch('/api/setup/migration-sql?file=003')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.sql) {
-          setUpgradeSqlContent(data.sql);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const handleTestConnection = async () => {
     setChecking(true);
+    setStatusError(null);
     try {
-      await onRefreshStatus();
-      showToast('Connection check completed', 'info');
+      const [statusRes, sql001Res, sql003Res] = await Promise.all([
+        authFetch('/api/setup/status'),
+        authFetch('/api/setup/migration-sql'),
+        authFetch('/api/setup/migration-sql?file=003'),
+      ]);
+
+      const parsedStatus = await readApiResponse<SetupStatus>(statusRes);
+      if (!parsedStatus.ok || !parsedStatus.data) {
+        setStatusError(parsedStatus.error || 'Unable to verify administrator environment status.');
+      } else {
+        setSetupStatus(parsedStatus.data);
+      }
+
+      const parsed001 = await readApiResponse<{ sql?: string }>(sql001Res);
+      if (parsed001.ok && parsed001.data?.sql) {
+        setSqlContent(parsed001.data.sql);
+      }
+
+      const parsed003 = await readApiResponse<{ sql?: string }>(sql003Res);
+      if (parsed003.ok && parsed003.data?.sql) {
+        setUpgradeSqlContent(parsed003.data.sql);
+      }
+    } catch {
+      setStatusError('Network error reaching protected administrator setup service.');
     } finally {
       setChecking(false);
     }
+  }, [authFetch, user]);
+
+  useEffect(() => {
+    if (!user || user.role !== 'admin') {
+      onNavigate('admin-login');
+      return;
+    }
+    loadProtectedSetup();
+  }, [user, loadProtectedSetup, onNavigate]);
+
+  if (!user || user.role !== 'admin') {
+    return null;
+  }
+
+  const handleTestConnection = async () => {
+    await loadProtectedSetup();
+    showToast('Environment check completed', 'info');
   };
 
   const handleCopySql = async (text: string, label: string) => {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      showToast(`${label} copied`, 'success', 'Paste this into your Supabase SQL Editor and click Run.');
+      showToast(
+        `${label} copied`,
+        'success',
+        'Paste this into your Supabase SQL Editor and click Run.',
+      );
     } catch {
       showToast('Copy failed', 'error', 'Select the SQL text below and copy it manually.');
     }
@@ -86,7 +113,7 @@ export function SetupWizardPage({
     setCreatingAdmin(true);
 
     try {
-      const response = await fetch('/api/setup/bootstrap-admin', {
+      const response = await authFetch('/api/setup/bootstrap-admin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -111,8 +138,7 @@ export function SetupWizardPage({
         'success',
         'Sign in via Administrator Login with your username, matric number, surname, and admin activation code.',
       );
-      await onRefreshStatus();
-      onNavigate('admin-login');
+      await loadProtectedSetup();
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Connection failed';
       setAdminError(
@@ -134,21 +160,27 @@ export function SetupWizardPage({
       <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
         <button
           type="button"
-          onClick={() => onNavigate('home')}
+          onClick={() => onNavigate('admin-dashboard')}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#0B1F3A]"
         >
           <ArrowLeft className="h-4 w-4" />
-          Back to Homepage
+          Back to Admin Console
         </button>
 
         <div className="mt-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <p className="text-sm font-medium text-[#A87E15]">Phase 1 Environment Setup</p>
+            <p className="text-sm font-medium text-[#A87E15]">
+              Protected Administrator Environment Setup
+            </p>
             <h1 className="mt-1 font-display text-2xl font-bold text-[#0B1F3A] sm:text-3xl">
               Supabase &amp; Administrator Setup Checklist
             </h1>
             <p className="mt-1.5 text-sm text-slate-600">
-              Follow these three steps in order. Every check tests your live Supabase project.
+              Restricted to authenticated administrators. Signed in as{' '}
+              <span className="font-semibold text-[#0B1F3A]">
+                {user.firstName} {user.surname}
+              </span>
+              .
             </p>
           </div>
           <button
@@ -158,9 +190,18 @@ export function SetupWizardPage({
             className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-[#0B1F3A] hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
           >
             <RefreshCw className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`} />
-            {checking ? 'Testing...' : 'Test Connection'}
+            {checking ? 'Checking...' : 'Test Connection'}
           </button>
         </div>
+
+        {statusError && (
+          <div
+            role="alert"
+            className="mt-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"
+          >
+            {statusError}
+          </div>
+        )}
 
         <div className="mt-8 space-y-6">
           {/* Step 1: Environment Variables */}
@@ -174,16 +215,24 @@ export function SetupWizardPage({
                 )}
                 <div>
                   <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
-                    Step 1. Connect your Supabase Project Keys
+                    Step 1. Backend Environment Variables (Vercel / Node Runtime)
                   </h2>
                   <p className="mt-1 text-sm text-slate-600">
-                    In your Supabase Dashboard, go to <strong>Project Settings → API Keys</strong>{' '}
-                    and add these secret environment variables in Settings → Secrets:
+                    These checks read server-side{' '}
+                    <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">process.env</code>{' '}
+                    from your Vercel Project Environment Variables (or local Node{' '}
+                    <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">.env</code>) — not
+                    Supabase Edge Function Secrets.
                   </p>
+                  {setupStatus?.env.runtimeSource && (
+                    <p className="mt-1 text-xs font-medium text-slate-500">
+                      Active backend source: {setupStatus.env.runtimeSource}
+                    </p>
+                  )}
                 </div>
               </div>
               <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
-                {envOk && connected ? 'Connected' : 'Pending'}
+                {checking && !setupStatus ? 'Checking...' : envOk && connected ? 'Connected' : 'Pending'}
               </span>
             </div>
 
@@ -200,18 +249,18 @@ export function SetupWizardPage({
                   <span className="font-mono text-xs font-medium text-slate-800">{item.name}</span>
                   <span
                     className={`text-xs font-semibold ${
-                      item.ok ? 'text-emerald-700' : 'text-amber-700'
+                      !setupStatus ? 'text-slate-500' : item.ok ? 'text-emerald-700' : 'text-amber-700'
                     }`}
                   >
-                    {item.ok ? 'Set' : 'Missing'}
+                    {!setupStatus ? 'Checking...' : item.ok ? 'Set' : 'Missing'}
                   </span>
                 </div>
               ))}
             </div>
 
             <p className="mt-3 text-xs text-slate-500">
-              Also recommended in Secrets: <code>CODE_PEPPER</code>, <code>PORTAL_AUTH_DOMAIN</code>
-              , <code>ADMIN_BOOTSTRAP_KEY</code>, and <code>ADMIN_ACTIVATION_CODE</code>.
+              Also configure in Vercel Environment Variables: <code>CODE_PEPPER</code>,{' '}
+              <code>PORTAL_AUTH_DOMAIN</code>, and <code>ADMIN_BOOTSTRAP_KEY</code>.
             </p>
           </section>
 
@@ -226,7 +275,7 @@ export function SetupWizardPage({
                 )}
                 <div>
                   <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
-                    Step 2. Create Database Tables &amp; Security Rules
+                    Step 2. Database Tables &amp; Security Rules
                   </h2>
                   <p className="mt-1 text-sm text-slate-600">
                     {needsUpgrade
@@ -236,7 +285,13 @@ export function SetupWizardPage({
                 </div>
               </div>
               <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
-                {schemaReady ? 'Tables Ready' : needsUpgrade ? 'Upgrade Needed' : 'Not Run Yet'}
+                {!setupStatus
+                  ? 'Checking...'
+                  : schemaReady
+                    ? 'Tables Ready'
+                    : needsUpgrade
+                      ? 'Upgrade Needed'
+                      : 'Not Run Yet'}
               </span>
             </div>
 
@@ -276,7 +331,7 @@ export function SetupWizardPage({
             )}
           </section>
 
-          {/* Step 3: First Administrator Creation */}
+          {/* Step 3: Administrator Provisioning Status */}
           <section className="rounded-2xl border border-slate-200 bg-white p-6">
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-start gap-3">
@@ -287,17 +342,17 @@ export function SetupWizardPage({
                 )}
                 <div>
                   <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
-                    Step 3. Provision the First Administrator Account
+                    Step 3. Administrator Provisioning Status
                   </h2>
                   <p className="mt-1 text-sm text-slate-600">
                     {hasAdmin
-                      ? 'An administrator account already exists. One-time bootstrap is permanently locked.'
+                      ? 'An administrator account is active in the database. One-time bootstrap is permanently locked.'
                       : 'Assign the administrator role securely in the database. The administrator activation code is stored as a secure server hash.'}
                   </p>
                 </div>
               </div>
               <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
-                {hasAdmin ? 'Configured' : 'Waiting'}
+                {!setupStatus ? 'Checking...' : hasAdmin ? 'Configured' : 'Waiting'}
               </span>
             </div>
 
@@ -305,17 +360,17 @@ export function SetupWizardPage({
               <div className="mt-5">
                 <button
                   type="button"
-                  onClick={() => onNavigate('admin-login')}
+                  onClick={() => onNavigate('admin-dashboard')}
                   className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53]"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  Go to Administrator Login
+                  Return to Admin Console
                 </button>
               </div>
             ) : !connected || !schemaReady ? (
               <p className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
-                Complete Steps 1 and 2, then click <strong>Test Connection</strong> above to unlock
-                first-administrator provisioning.
+                Complete Steps 1 and 2, then click <strong>Test Connection</strong> above to verify
+                database tables.
               </p>
             ) : (
               <form onSubmit={handleCreateFirstAdmin} className="mt-5 space-y-4">

@@ -41,7 +41,12 @@ function safeStringEqual(a: string, b: string): boolean {
 async function verifyStudentIdentityRecord(matricNumber: string, surname: string) {
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    return { ok: false as const, status: 503, error: 'Database is not connected yet.' };
+    console.error('[auth/student] Supabase environment variables are missing or invalid.');
+    return {
+      ok: false as const,
+      status: 500,
+      error: 'Student verification is temporarily unavailable. Please contact your class administrator.',
+    };
   }
 
   const normalizedMatric = normalizeMatricNumber(matricNumber);
@@ -102,7 +107,12 @@ async function verifyActivationEligibility(
 ) {
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    return { ok: false as const, status: 503, error: 'Database is not connected yet.' };
+    console.error('[auth/student] Supabase environment variables are missing or invalid.');
+    return {
+      ok: false as const,
+      status: 500,
+      error: 'Student activation is temporarily unavailable. Please contact your class administrator.',
+    };
   }
 
   const normalizedMatric = normalizeMatricNumber(matricNumber);
@@ -430,7 +440,10 @@ router.post('/student/activate/verify', authRateLimiter, async (req: Request, re
 router.post('/student/activate/complete', authRateLimiter, async (req: Request, res: Response) => {
   const supabaseAdmin = getSupabaseAdmin();
   if (!supabaseAdmin) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    console.error('[auth/student/complete] Supabase environment variables are missing or invalid.');
+    res.status(500).json({
+      error: 'Student activation is temporarily unavailable. Please contact your class administrator.',
+    });
     return;
   }
 
@@ -559,7 +572,10 @@ router.post('/student/login', authRateLimiter, async (req: Request, res: Respons
   const supabaseAdmin = getSupabaseAdmin();
   const supabasePublic = getSupabasePublic();
   if (!supabaseAdmin || !supabasePublic) {
-    res.status(500).json({ error: 'Database is not connected yet.' });
+    console.error('[auth/student/login] Supabase environment variables are missing or invalid.');
+    res.status(500).json({
+      error: 'Student sign-in is temporarily unavailable. Please contact your class administrator.',
+    });
     return;
   }
 
@@ -640,7 +656,10 @@ router.post('/student/login', authRateLimiter, async (req: Request, res: Respons
 router.post('/student/recover', authRateLimiter, async (req: Request, res: Response) => {
   const supabaseAdmin = getSupabaseAdmin();
   if (!supabaseAdmin) {
-    res.status(500).json({ error: 'Database is not connected yet.' });
+    console.error('[auth/student/recover] Supabase environment variables are missing or invalid.');
+    res.status(500).json({
+      error: 'Password recovery is temporarily unavailable. Please contact your class administrator.',
+    });
     return;
   }
 

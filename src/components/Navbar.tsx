@@ -157,13 +157,6 @@ export function Navbar({ currentRoute, onNavigate, user }: NavbarProps) {
             </button>
             <button
               type="button"
-              onClick={() => handleNav('setup')}
-              className="flex h-11 items-center rounded-lg px-3 text-left text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Database Setup
-            </button>
-            <button
-              type="button"
               onClick={() => handleNav('student-activate')}
               className="mt-2 flex h-11 items-center justify-center rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53]"
             >

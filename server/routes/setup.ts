@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import { getEnvConfig, getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
+import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { authRateLimiter } from '../middleware/rateLimit.ts';
 import {
   buildInternalAdminEmail,
@@ -13,6 +14,9 @@ import {
 } from '../utils/activationCode.ts';
 
 const router = Router();
+
+// Enforce authenticated database-assigned administrator access on ALL setup endpoints
+router.use(requireAdmin);
 
 function safeCompare(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');

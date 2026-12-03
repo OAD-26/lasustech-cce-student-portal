@@ -2,15 +2,15 @@ import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, ShieldAlert } fro
 import { useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
-import type { PortalRoute, SetupStatus } from '../types/portal.ts';
+import type { PortalRoute } from '../types/portal.ts';
 import { readApiResponse } from '../utils/api.ts';
 
 interface StudentAuthProps {
-  setupStatus: SetupStatus | null;
+  portalUnavailable?: boolean;
   onNavigate: (route: PortalRoute) => void;
 }
 
-export function StudentLoginPage({ setupStatus, onNavigate }: StudentAuthProps) {
+export function StudentLoginPage({ portalUnavailable = false, onNavigate }: StudentAuthProps) {
   const { signInStudent } = useAuth();
   const { showToast } = useToast();
 
@@ -126,17 +126,13 @@ export function StudentLoginPage({ setupStatus, onNavigate }: StudentAuthProps) 
             </div>
           )}
 
-          {(!setupStatus?.connected || !setupStatus?.schemaReady) && (
+          {portalUnavailable && (
             <div className="mt-5 rounded-xl border border-[#C59B27]/40 bg-[#FBF5E3] p-4 text-xs leading-relaxed text-[#0B1F3A]">
-              <p className="font-semibold">Database not connected yet</p>
-              <p className="mt-1">Connect Supabase in the Setup Guide before signing in.</p>
-              <button
-                type="button"
-                onClick={() => onNavigate('setup')}
-                className="mt-2 font-semibold underline underline-offset-4"
-              >
-                Check Setup Status
-              </button>
+              <p className="font-semibold">Student portal temporarily unavailable</p>
+              <p className="mt-1">
+                Sign-in is temporarily unavailable right now. Please try again shortly or contact
+                your 100-level class administrator.
+              </p>
             </div>
           )}
 
@@ -165,7 +161,7 @@ export function StudentLoginPage({ setupStatus, onNavigate }: StudentAuthProps) 
                   required
                   pattern="^260403010\d{3}$"
                   value={matricNumber}
-                  onChange={(e) => setMatricNumber(e.target.value)}
+                  onChange={(e) => setMatricNumber(e.target.value.replace(/\s+/g, ''))}
                   placeholder="260403010002"
                   className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
                 />
@@ -451,7 +447,7 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
               required
               pattern="^260403010\d{3}$"
               value={matricNumber}
-              onChange={(e) => setMatricNumber(e.target.value)}
+              onChange={(e) => setMatricNumber(e.target.value.replace(/\s+/g, ''))}
               placeholder="260403010002"
               className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
             />

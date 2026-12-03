@@ -32,17 +32,17 @@ export async function requireAuth(
   next: NextFunction,
 ) {
   try {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
     const supabase = getSupabaseAdmin();
     if (!supabase) {
       res.status(500).json({
         error: 'Database connection is not configured yet.',
       });
-      return;
-    }
-
-    const token = extractBearerToken(req);
-    if (!token) {
-      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
 

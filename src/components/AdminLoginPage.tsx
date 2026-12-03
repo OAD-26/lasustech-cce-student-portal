@@ -2,14 +2,13 @@ import { ArrowLeft, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
-import type { PortalRoute, SetupStatus } from '../types/portal.ts';
+import type { PortalRoute } from '../types/portal.ts';
 
 interface AdminLoginPageProps {
-  setupStatus: SetupStatus | null;
   onNavigate: (route: PortalRoute) => void;
 }
 
-export function AdminLoginPage({ setupStatus, onNavigate }: AdminLoginPageProps) {
+export function AdminLoginPage({ onNavigate }: AdminLoginPageProps) {
   const { signInAdmin } = useAuth();
   const { showToast } = useToast();
 
@@ -20,9 +19,6 @@ export function AdminLoginPage({ setupStatus, onNavigate }: AdminLoginPageProps)
   const [showCode, setShowCode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const notReady =
-    setupStatus !== null && (!setupStatus.connected || !setupStatus.schemaReady || !setupStatus.hasAdmin);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -67,24 +63,6 @@ export function AdminLoginPage({ setupStatus, onNavigate }: AdminLoginPageProps)
           <p className="mt-2 text-sm text-slate-600">
             All four administrator credentials are verified on the server before access is granted.
           </p>
-
-          {notReady && (
-            <div className="mt-5 rounded-xl border border-[#C59B27]/40 bg-[#FBF5E3] p-4 text-xs leading-relaxed text-[#0B1F3A]">
-              <p className="font-semibold">Initial setup not finished yet</p>
-              <p className="mt-1">
-                {!setupStatus?.connected || !setupStatus?.schemaReady
-                  ? 'Supabase must be connected and tables created before signing in.'
-                  : 'No administrator account exists yet. Provision the administrator account in the Setup Guide.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => onNavigate('setup')}
-                className="mt-2.5 font-semibold underline underline-offset-4"
-              >
-                Open Setup Checklist
-              </button>
-            </div>
-          )}
 
           {error && (
             <div

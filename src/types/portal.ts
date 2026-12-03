@@ -5,16 +5,18 @@ export type PortalRoute =
   | 'student-dashboard'
   | 'admin-login'
   | 'admin-dashboard'
-  | 'setup';
+  | 'admin-setup';
 
 export interface EnvStatus {
   supabaseUrlPresent: boolean;
   supabaseAnonKeyPresent: boolean;
   supabaseServiceRolePresent: boolean;
   codePepperPresent: boolean;
+  adminActivationCodeEnvPresent?: boolean;
   isConfigured: boolean;
   missingVars: string[];
   bootstrapKeyRequired: boolean;
+  runtimeSource?: string;
 }
 
 export interface SetupStatus {

@@ -15,6 +15,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type { PortalRoute, StudentDashboardData } from '../types/portal.ts';
+import { readApiResponse } from '../utils/api.ts';
 
 interface StudentDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -46,12 +47,12 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
     setError(null);
     try {
       const response = await authFetch('/api/student/dashboard');
-      const payload = await response.json();
-      if (!response.ok) {
-        setError(payload.error || 'Unable to load student dashboard.');
+      const parsed = await readApiResponse<StudentDashboardData>(response);
+      if (!parsed.ok || !parsed.data) {
+        setError(parsed.error || 'Unable to load student dashboard.');
         return;
       }
-      setData(payload);
+      setData(parsed.data);
     } catch {
       setError('Network error loading your dashboard.');
     } finally {

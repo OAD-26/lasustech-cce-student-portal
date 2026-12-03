@@ -4,18 +4,16 @@ import {
   Building2,
   Calendar,
   Compass,
-  Database,
   Lock,
   Mail,
   MapPin,
   ShieldCheck,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { PortalRoute, PublicOverview, SetupStatus } from '../types/portal.ts';
+import type { PortalRoute, PublicOverview } from '../types/portal.ts';
 
 interface PublicHomePageProps {
   overview: PublicOverview | null;
-  setupStatus: SetupStatus | null;
   loading: boolean;
   onNavigate: (route: PortalRoute, sectionId?: string) => void;
 }
@@ -34,7 +32,6 @@ function formatDate(dateString: string) {
 
 export function PublicHomePage({
   overview,
-  setupStatus,
   loading,
   onNavigate,
 }: PublicHomePageProps) {
@@ -46,33 +43,8 @@ export function PublicHomePage({
     overview?.settings?.support_office ||
     'CCE 100-Level Class Representative Desk, Faculty of Engineering Complex';
 
-  const needsSetup = setupStatus !== null && (!setupStatus.connected || !setupStatus.schemaReady);
-
   return (
     <main className="bg-white text-slate-900">
-      {/* Subtle Setup Notice Bar (only shown when Supabase is not yet connected) */}
-      {needsSetup && (
-        <div className="border-b border-[#C59B27]/30 bg-[#FBF5E3]">
-          <div className="mx-auto flex max-w-6xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
-            <div className="flex items-start gap-2.5 text-sm text-[#0B1F3A]">
-              <Database className="mt-0.5 h-4 w-4 shrink-0 text-[#A87E15]" />
-              <p>
-                <span className="font-semibold">Database setup required:</span>{' '}
-                {setupStatus.message}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('setup')}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#132E53] transition-colors whitespace-nowrap"
-            >
-              Open Setup Guide
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Hero Section */}
       <section className="border-b border-slate-200 bg-white">
         <div className="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16 lg:px-8 lg:py-20">
@@ -297,22 +269,15 @@ export function PublicHomePage({
               </div>
             ) : !overview?.connected || !overview?.schemaReady ? (
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-8 text-center">
-                <Database className="mx-auto h-8 w-8 text-[#0B1F3A]" />
+                <Calendar className="mx-auto h-8 w-8 text-[#0B1F3A]" />
                 <h3 className="mt-3 font-display text-lg font-semibold text-[#0B1F3A]">
-                  Connect Supabase to load live announcements
+                  Public announcements are currently unavailable
                 </h3>
                 <p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-slate-600">
-                  Public announcements come directly from your PostgreSQL database. Once you add
-                  your Supabase credentials and run the database schema, published notices will
-                  appear here automatically.
+                  Departmental notices will appear here automatically once published by the
+                  100-level class administration. Sign in or activate your student account to
+                  view internal class updates.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('setup')}
-                  className="mt-5 inline-flex h-10 items-center justify-center rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53]"
-                >
-                  View Setup Instructions
-                </button>
               </div>
             ) : overview.announcements.length === 0 ? (
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-8 text-center">
@@ -441,15 +406,6 @@ export function PublicHomePage({
                     className="hover:text-white hover:underline underline-offset-4"
                   >
                     Administrator Console
-                  </button>
-                </li>
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('setup')}
-                    className="hover:text-white hover:underline underline-offset-4"
-                  >
-                    Database &amp; Setup Checklist
                   </button>
                 </li>
               </ul>

@@ -1,60 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type NextFunction, type Request, type Response } from 'express';
-import helmet from 'helmet';
+import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import { createApiApp } from './server/app.ts';
 import { getEnvConfig } from './server/config/env.ts';
-import { apiRateLimiter } from './server/middleware/rateLimit.ts';
-import adminRoutes from './server/routes/admin.ts';
-import authRoutes from './server/routes/auth.ts';
-import publicRoutes from './server/routes/public.ts';
-import setupRoutes from './server/routes/setup.ts';
-import studentRoutes from './server/routes/student.ts';
 
 async function startServer() {
   const cfg = getEnvConfig();
-  const app = express();
-
-  app.set('trust proxy', 1);
-
-  app.use(
-    helmet({
-      frameguard: false,
-      contentSecurityPolicy: false,
-      crossOriginEmbedderPolicy: false,
-      crossOriginOpenerPolicy: false,
-      crossOriginResourcePolicy: false,
-    }),
-  );
-
-  app.use(express.json({ limit: '1mb' }));
-  app.use('/api', apiRateLimiter);
-
-  // Health & API routes
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
-  });
-
-  app.use('/api/setup', setupRoutes);
-  app.use('/api/public', publicRoutes);
-  app.use('/api/auth', authRoutes);
-  app.use('/api/admin', adminRoutes);
-  app.use('/api/student', studentRoutes);
-
-  // Ensure unknown /api routes return JSON instead of falling through to SPA HTML
-  app.use('/api', (_req: Request, res: Response) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
-  });
-
-  // Ensure unexpected Express errors on /api return JSON instead of HTML
-  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (req.path.startsWith('/api')) {
-      console.error('[express/api] error:', err instanceof Error ? err.message : err);
-      res.status(500).json({ error: 'An unexpected server error occurred.' });
-      return;
-    }
-    next(err);
-  });
+  const app = createApiApp();
 
   // Mount Vite dev middleware in development or serve built dist/ in production
   const isProduction = cfg.nodeEnv === 'production';
