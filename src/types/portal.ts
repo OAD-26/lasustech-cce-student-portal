@@ -132,10 +132,12 @@ export interface PortalSettingsRecord {
 
 export interface AuditLogRecord {
   id: string;
+  actor_id?: string | null;
   action: string;
   target_type: string;
   target_id: string | null;
   details: Record<string, unknown>;
+  ip_address?: string | null;
   created_at: string;
 }
 
@@ -143,6 +145,7 @@ export interface AdminOverview {
   stats: AdminStats;
   settings: PortalSettingsRecord | null;
   auditLogs: AuditLogRecord[];
+  codePepperConfigured?: boolean;
 }
 
 export interface StudentDashboardData {

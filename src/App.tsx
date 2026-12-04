@@ -10,6 +10,7 @@ import { StudentActivationPage, StudentLoginPage } from './components/StudentPor
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { ToastProvider } from './context/ToastContext.tsx';
 import type { AuthUser, PortalRoute, PublicOverview } from './types/portal.ts';
+import { logClientError, readApiResponse } from './utils/api.ts';
 
 function getInitialRoute(): PortalRoute {
   if (typeof window !== 'undefined') {
@@ -90,11 +91,20 @@ function PortalShell() {
     setLoading(true);
     try {
       const publicRes = await fetch('/api/public/overview');
-      if (publicRes.ok) {
-        setPublicOverview(await publicRes.json());
+      const parsed = await readApiResponse<PublicOverview>(publicRes);
+      if (parsed.ok && parsed.data) {
+        setPublicOverview(parsed.data);
+      } else {
+        logClientError('public-overview', 'OVERVIEW_HTTP_ERROR', new Error(parsed.error || 'Failed'), {
+          endpoint: '/api/public/overview',
+          status: parsed.status,
+          requestId: parsed.requestId,
+        });
       }
-    } catch {
-      // Keep honest null state if backend is unreachable
+    } catch (err) {
+      logClientError('public-overview', 'OVERVIEW_NETWORK_ERROR', err, {
+        endpoint: '/api/public/overview',
+      });
     } finally {
       setLoading(false);
     }

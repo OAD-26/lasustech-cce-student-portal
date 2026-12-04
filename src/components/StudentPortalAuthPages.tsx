@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type { PortalRoute } from '../types/portal.ts';
-import { readApiResponse } from '../utils/api.ts';
+import { logClientError, readApiResponse } from '../utils/api.ts';
 
 interface StudentAuthProps {
   portalUnavailable?: boolean;
@@ -68,8 +68,13 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
       setPassword('');
       setRecoverCode('');
       setNewPassword('');
-    } catch {
-      setError('Network error resetting password.');
+    } catch (err) {
+      logClientError('student-auth', 'PASSWORD_RECOVERY_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/student/recover',
+        matricNumber,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setError(`Network error resetting password (${detail}).`);
     } finally {
       setLoading(false);
     }
@@ -228,7 +233,7 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
                   required
                   pattern="^260403010\d{3}$"
                   value={matricNumber}
-                  onChange={(e) => setMatricNumber(e.target.value)}
+                  onChange={(e) => setMatricNumber(e.target.value.replace(/[\s-]+/g, ''))}
                   placeholder="260403010002"
                   className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900"
                 />
@@ -252,7 +257,11 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
                   type="text"
                   required
                   value={recoverCode}
-                  onChange={(e) => setRecoverCode(e.target.value)}
+                  onChange={(e) =>
+                    setRecoverCode(
+                      e.target.value.replace(/[\u2010-\u2015\u2212]/g, '-').toUpperCase(),
+                    )
+                  }
                   placeholder="CCE-XXXX-XXX"
                   className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm uppercase text-slate-900"
                 />
@@ -339,8 +348,13 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
       setVerifiedFirstName(parsed.data?.studentPreview?.firstName || 'Student');
       setStep('code');
       showToast('Student record verified', 'success', 'Enter your CCE-XXXX-XXX activation code.');
-    } catch {
-      setError('Network error contacting verification service.');
+    } catch (err) {
+      logClientError('student-activate', 'VERIFY_IDENTITY_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/student/activate/verify-identity',
+        matricNumber,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setError(`Network error contacting verification service (${detail}).`);
     } finally {
       setLoading(false);
     }
@@ -363,8 +377,13 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
       }
       setStep('password');
       showToast('Activation code verified', 'success', 'Now create your private password.');
-    } catch {
-      setError('Network error contacting verification service.');
+    } catch (err) {
+      logClientError('student-activate', 'VERIFY_CODE_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/student/activate/verify',
+        matricNumber,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setError(`Network error contacting verification service (${detail}).`);
     } finally {
       setLoading(false);
     }
@@ -402,8 +421,13 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
         'Sign in with your matriculation number and password.',
       );
       onSuccess();
-    } catch {
-      setError('Network error completing activation.');
+    } catch (err) {
+      logClientError('student-activate', 'COMPLETE_ACTIVATION_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/student/activate/complete',
+        matricNumber,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setError(`Network error completing activation (${detail}).`);
     } finally {
       setLoading(false);
     }
@@ -494,7 +518,11 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
               type="text"
               required
               value={activationCode}
-              onChange={(e) => setActivationCode(e.target.value)}
+              onChange={(e) =>
+                setActivationCode(
+                  e.target.value.replace(/[\u2010-\u2015\u2212]/g, '-').toUpperCase(),
+                )
+              }
               placeholder="CCE-XXXX-XXX"
               className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm uppercase text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
             />

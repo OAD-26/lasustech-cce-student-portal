@@ -32,7 +32,19 @@ export function generateReadableActivationCode(): string {
 }
 
 export function normalizeActivationCode(rawCode: string): string {
-  return rawCode.trim().toUpperCase().replace(/\s+/g, '');
+  const cleaned = rawCode
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+
+  const compact = cleaned.replace(/-/g, '');
+  const compactMatch = compact.match(/^CCE([A-Z0-9]{4})([A-Z0-9]{3})$/);
+  if (compactMatch) {
+    return `CCE-${compactMatch[1]}-${compactMatch[2]}`;
+  }
+
+  return cleaned;
 }
 
 export function isValidActivationCodeFormat(code: string): boolean {
@@ -66,7 +78,7 @@ export function computeExpiryIso(days = ACTIVATION_CODE_TTL_DAYS): string {
 }
 
 export function normalizeMatricNumber(raw: string): string {
-  return raw.trim().replace(/\s+/g, '');
+  return raw.replace(/[\u2010-\u2015\u2212\s-]+/g, '').trim();
 }
 
 export function isValidCceMatricNumber(raw: string): boolean {

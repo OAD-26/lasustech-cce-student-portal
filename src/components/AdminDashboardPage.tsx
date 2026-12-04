@@ -25,11 +25,13 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type {
   AdminOverview,
+  AuditLogRecord,
   GeneratedCodePayload,
   PaymentHistoryRecord,
   PortalRoute,
   StudentRecord,
 } from '../types/portal.ts';
+import { logClientError, readApiResponse } from '../utils/api.ts';
 
 interface AdminDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -51,21 +53,74 @@ interface CsvPreviewRow {
 const MATRIC_PATTERN = /^260403010\d{3}$/;
 const RESERVED_ADMIN_MATRIC = '260403010001';
 
+function splitCsvLine(line: string): string[] {
+  const fields: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      fields.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  fields.push(current.trim());
+  return fields;
+}
+
+function formatAuditMetadata(log: AuditLogRecord): {
+  summary: string;
+  outcome: string;
+  metadataItems: { label: string; value: string }[];
+} {
+  const details = log.details || {};
+  const outcome = typeof details.outcome === 'string' ? details.outcome : 'INFO';
+  const summary =
+    typeof details.summary === 'string' && details.summary.trim()
+      ? details.summary
+      : `${log.action} on ${log.target_type}`;
+
+  const ignoredKeys = new Set(['summary', 'outcome', 'recordedAt', 'userAgent']);
+  const metadataItems: { label: string; value: string }[] = [];
+
+  for (const [key, val] of Object.entries(details)) {
+    if (ignoredKeys.has(key) || val === null || val === undefined || val === '') continue;
+    const formattedValue =
+      typeof val === 'object' ? JSON.stringify(val) : String(val);
+    metadataItems.push({ label: key, value: formattedValue });
+  }
+
+  return { summary, outcome, metadataItems };
+}
+
 function parseCsvText(raw: string): CsvPreviewRow[] {
-  const lines = raw
+  const cleanRaw = raw.replace(/^\uFEFF/, '');
+  const lines = cleanRaw
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
 
   if (lines.length === 0) return [];
 
-  const firstParts = lines[0].split(',').map((h) => h.trim().toLowerCase());
+  const firstParts = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
   const hasHeader =
     firstParts.includes('first_name') ||
     firstParts.includes('matric_number') ||
     firstParts.includes('surname');
 
-  const headerMap = hasHeader ? firstParts : ['first_name', 'surname', 'other_names', 'matric_number', 'department', 'level', 'payment_status'];
+  const headerMap = hasHeader
+    ? firstParts
+    : ['first_name', 'surname', 'other_names', 'matric_number', 'department', 'level', 'payment_status'];
   const dataLines = hasHeader ? lines.slice(1) : lines;
   const seenMatrics = new Set<string>();
 
@@ -76,7 +131,7 @@ function parseCsvText(raw: string): CsvPreviewRow[] {
   };
 
   return dataLines.map((line) => {
-    const cols = line.split(',').map((c) => c.trim());
+    const cols = splitCsvLine(line);
     const first_name = colVal(cols, 'first_name', 0);
     const surname = colVal(cols, 'surname', 1);
     const other_names = colVal(cols, 'other_names', 2);
@@ -168,36 +223,47 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         authFetch('/api/admin/payments'),
       ]);
 
-      const overviewData = await overviewRes.json();
-      if (!overviewRes.ok) {
-        setError(overviewData.error || 'Unable to load administrator dashboard.');
+      const [parsedOverview, parsedStudents, parsedPayments] = await Promise.all([
+        readApiResponse<AdminOverview>(overviewRes),
+        readApiResponse<{ students?: StudentRecord[] }>(studentsRes),
+        readApiResponse<{ payments?: PaymentHistoryRecord[] }>(paymentsRes),
+      ]);
+
+      if (!parsedOverview.ok || !parsedOverview.data) {
+        setError(parsedOverview.error || 'Unable to load administrator dashboard.');
         return;
       }
 
-      setOverview(overviewData);
-      if (overviewData.settings) {
-        const defaultAmt = String(overviewData.settings.class_dues_amount_ngn ?? 500);
+      setOverview(parsedOverview.data);
+      if (parsedOverview.data.settings) {
+        const defaultAmt = String(parsedOverview.data.settings.class_dues_amount_ngn ?? 500);
         setDuesAmount(defaultAmt);
         setPayAmount(defaultAmt);
-        setSupportEmail(overviewData.settings.support_email || '');
-        setSupportOffice(overviewData.settings.support_office || '');
+        setSupportEmail(parsedOverview.data.settings.support_email || '');
+        setSupportOffice(parsedOverview.data.settings.support_office || '');
       }
 
-      if (studentsRes.ok) {
-        const sData = await studentsRes.json();
-        setStudents(sData.students || []);
+      if (parsedStudents.ok && parsedStudents.data) {
+        setStudents(parsedStudents.data.students || []);
+      } else if (!parsedStudents.ok) {
+        showToast('Could not load full student list', 'error', parsedStudents.error || undefined);
       }
 
-      if (paymentsRes.ok) {
-        const pData = await paymentsRes.json();
-        setPayments(pData.payments || []);
+      if (parsedPayments.ok && parsedPayments.data) {
+        setPayments(parsedPayments.data.payments || []);
+      } else if (!parsedPayments.ok) {
+        showToast('Could not load payment history', 'error', parsedPayments.error || undefined);
       }
-    } catch {
-      setError('Network error loading dashboard data.');
+    } catch (err) {
+      logClientError('admin-dashboard', 'LOAD_ALL_NETWORK_ERROR', err, {
+        adminId: user?.id || null,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setError(`Network error loading dashboard data (${detail}).`);
     } finally {
       setLoading(false);
     }
-  }, [authFetch]);
+  }, [authFetch, showToast, user?.id]);
 
   useEffect(() => {
     if (!user || user.role !== 'admin') {
@@ -233,15 +299,19 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           supportOffice,
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Could not save settings', 'error', data.error);
+      const parsed = await readApiResponse(response);
+      if (!parsed.ok) {
+        showToast('Could not save settings', 'error', parsed.error || undefined);
         return;
       }
       showToast('Portal settings updated', 'success');
       await loadAll();
-    } catch {
-      showToast('Network error saving settings', 'error');
+    } catch (err) {
+      logClientError('admin-settings', 'SAVE_SETTINGS_NETWORK_ERROR', err, {
+        endpoint: '/api/admin/settings',
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error saving settings', 'error', detail);
     } finally {
       setSavingSettings(false);
     }
@@ -264,20 +334,29 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           paymentStatus: newPaymentStatus,
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Could not add student', 'error', data.error);
+      const parsed = await readApiResponse<{ student?: StudentRecord }>(response);
+      if (!parsed.ok || !parsed.data?.student) {
+        showToast('Could not add student', 'error', parsed.error || undefined);
         return;
       }
-      showToast('Student added', 'success', `${data.student.matric_number} is now in the registry.`);
+      showToast(
+        'Student added',
+        'success',
+        `${parsed.data.student.matric_number} is now in the registry.`,
+      );
       setNewFirstName('');
       setNewSurname('');
       setNewOtherNames('');
       setNewMatric('');
       setNewPaymentStatus('UNPAID');
       await loadAll();
-    } catch {
-      showToast('Network error adding student', 'error');
+    } catch (err) {
+      logClientError('admin-students', 'ADD_STUDENT_NETWORK_ERROR', err, {
+        endpoint: '/api/admin/students',
+        matricNumber: newMatric,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error adding student', 'error', detail);
     } finally {
       setAddingStudent(false);
     }
@@ -304,7 +383,18 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     const reader = new FileReader();
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : '';
-      setCsvRows(parseCsvText(text));
+      const rows = parseCsvText(text);
+      if (rows.length === 0) {
+        showToast('CSV file is empty', 'error', 'Upload a CSV with at least one student row.');
+      }
+      setCsvRows(rows);
+    };
+    reader.onerror = () => {
+      logClientError('admin-csv', 'FILE_READ_FAILED', reader.error || new Error('FileReader error'), {
+        fileName: file.name,
+        fileSize: file.size,
+      });
+      showToast('Could not read CSV file', 'error', 'Ensure the file is a valid UTF-8 .csv file.');
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -326,21 +416,29 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           confirmVerifiedPayments: confirmVerifiedCsvPayments,
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Import failed', 'error', data.error);
+      const parsed = await readApiResponse<{
+        importedCount?: number;
+        skipped?: { matric_number: string; reason: string }[];
+      }>(response);
+      if (!parsed.ok || !parsed.data) {
+        showToast('Import failed', 'error', parsed.error || undefined);
         return;
       }
       showToast(
         'CSV import complete',
         'success',
-        `Imported ${data.importedCount} student(s). Skipped ${data.skipped?.length || 0}.`,
+        `Imported ${parsed.data.importedCount ?? 0} student(s). Skipped ${parsed.data.skipped?.length || 0}.`,
       );
       setCsvRows([]);
       setConfirmVerifiedCsvPayments(false);
       await loadAll();
-    } catch {
-      showToast('Network error during CSV import', 'error');
+    } catch (err) {
+      logClientError('admin-csv', 'IMPORT_CSV_NETWORK_ERROR', err, {
+        endpoint: '/api/admin/students/import-csv',
+        rowCount: validRows.length,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error during CSV import', 'error', detail);
     } finally {
       setImportingCsv(false);
     }
@@ -356,9 +454,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ activationStatus: nextStatus }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Update failed', 'error', data.error);
+      const parsed = await readApiResponse(response);
+      if (!parsed.ok) {
+        showToast('Update failed', 'error', parsed.error || undefined);
         return;
       }
       showToast(
@@ -366,6 +464,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         'info',
       );
       await loadAll();
+    } catch (err) {
+      logClientError('admin-students', 'TOGGLE_SUSPEND_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${student.id}`,
+        studentId: student.id,
+        nextStatus,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error updating account status', 'error', detail);
     } finally {
       setBusyStudentId(null);
     }
@@ -386,9 +492,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           notes: payNotes,
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Could not record payment', 'error', data.error);
+      const parsed = await readApiResponse(response);
+      if (!parsed.ok) {
+        showToast('Could not record payment', 'error', parsed.error || undefined);
         return;
       }
       showToast(
@@ -399,6 +505,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       setPayReceipt('');
       setPayNotes('');
       await loadAll();
+    } catch (err) {
+      logClientError('admin-payments', 'RECORD_PAYMENT_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${selectedPaymentStudent.id}/payments`,
+        studentId: selectedPaymentStudent.id,
+        decision,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error recording payment', 'error', detail);
     } finally {
       setSubmittingPayment(false);
     }
@@ -411,19 +525,31 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       const response = await authFetch(`/api/admin/students/${studentId}/activation-code`, {
         method: 'POST',
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Cannot generate code', 'error', data.error);
+      const parsed = await readApiResponse<{
+        plaintextCode: string;
+        expiresAt: string;
+        student: GeneratedCodePayload['student'];
+      }>(response);
+      if (!parsed.ok || !parsed.data) {
+        showToast('Cannot generate code', 'error', parsed.error || undefined);
         return;
       }
       setRevealedCode({
-        plaintextCode: data.plaintextCode,
-        expiresAt: data.expiresAt,
+        plaintextCode: parsed.data.plaintextCode,
+        expiresAt: parsed.data.expiresAt,
         kind: 'ACTIVATION',
-        student: data.student,
+        student: parsed.data.student,
       });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       showToast('Activation code generated', 'success', 'Copy and share it privately with the student.');
       await loadAll();
+    } catch (err) {
+      logClientError('admin-codes', 'GENERATE_ACTIVATION_CODE_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${studentId}/activation-code`,
+        studentId,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error generating activation code', 'error', detail);
     } finally {
       setBusyStudentId(null);
     }
@@ -438,23 +564,36 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ replace }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Action failed', 'error', data.error);
+      const parsed = await readApiResponse<{
+        plaintextCode?: string;
+        expiresAt?: string;
+        student?: GeneratedCodePayload['student'];
+      }>(response);
+      if (!parsed.ok) {
+        showToast('Action failed', 'error', parsed.error || undefined);
         return;
       }
-      if (replace && data.plaintextCode) {
+      if (replace && parsed.data?.plaintextCode && parsed.data.expiresAt && parsed.data.student) {
         setRevealedCode({
-          plaintextCode: data.plaintextCode,
-          expiresAt: data.expiresAt,
+          plaintextCode: parsed.data.plaintextCode,
+          expiresAt: parsed.data.expiresAt,
           kind: 'ACTIVATION',
-          student: data.student,
+          student: parsed.data.student,
         });
+        window.scrollTo({ top: 0, behavior: 'smooth' });
         showToast('Replacement activation code generated', 'success');
       } else {
         showToast('Unused activation code revoked', 'info');
       }
       await loadAll();
+    } catch (err) {
+      logClientError('admin-codes', 'REVOKE_ACTIVATION_CODE_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${studentId}/activation-code/revoke`,
+        studentId,
+        replace,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error updating activation code', 'error', detail);
     } finally {
       setBusyStudentId(null);
     }
@@ -467,18 +606,30 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       const response = await authFetch(`/api/admin/students/${studentId}/recovery-code`, {
         method: 'POST',
       });
-      const data = await response.json();
-      if (!response.ok) {
-        showToast('Cannot generate recovery code', 'error', data.error);
+      const parsed = await readApiResponse<{
+        plaintextCode: string;
+        expiresAt: string;
+        student: GeneratedCodePayload['student'];
+      }>(response);
+      if (!parsed.ok || !parsed.data) {
+        showToast('Cannot generate recovery code', 'error', parsed.error || undefined);
         return;
       }
       setRevealedCode({
-        plaintextCode: data.plaintextCode,
-        expiresAt: data.expiresAt,
+        plaintextCode: parsed.data.plaintextCode,
+        expiresAt: parsed.data.expiresAt,
         kind: 'RECOVERY',
-        student: data.student,
+        student: parsed.data.student,
       });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       showToast('Password recovery code generated', 'success');
+    } catch (err) {
+      logClientError('admin-codes', 'GENERATE_RECOVERY_CODE_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${studentId}/recovery-code`,
+        studentId,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error generating recovery code', 'error', detail);
     } finally {
       setBusyStudentId(null);
     }
@@ -491,7 +642,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       setCopiedCode(true);
       showToast('Activation code copied', 'success', revealedCode.plaintextCode);
       window.setTimeout(() => setCopiedCode(false), 2500);
-    } catch {
+    } catch (err) {
+      logClientError('admin-codes', 'COPY_CODE_CLIPBOARD_FAILED', err);
       showToast('Copy failed', 'error', 'Copy the code manually from the box.');
     }
   };
@@ -716,17 +868,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               </div>
 
               <section className="rounded-xl border border-slate-200 bg-white">
-                <div className="border-b border-slate-200 px-5 py-4">
-                  <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
-                    Recent Administrator Audit Log
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Tracks logins, student imports, dues approvals, and activation code actions.
-                  </p>
+                <div className="flex flex-col gap-2 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
+                      Recent Detailed Audit &amp; Security Log
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Tracks detailed outcomes, request IDs, student verifications, imports, dues approvals, activation codes, and failures.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadAll}
+                    disabled={loading}
+                    className="inline-flex h-8 items-center gap-1.5 self-start rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    Refresh Logs
+                  </button>
                 </div>
 
                 {loading ? (
-                  <div className="p-6 text-sm text-slate-500">Loading audit records...</div>
+                  <div className="p-6 text-sm text-slate-500">Loading detailed audit records...</div>
                 ) : !overview || overview.auditLogs.length === 0 ? (
                   <div className="p-6 text-sm text-slate-500">No audit records logged yet.</div>
                 ) : (
@@ -734,23 +897,62 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     <table className="w-full text-left text-sm">
                       <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                         <tr>
-                          <th className="px-5 py-3">Action</th>
-                          <th className="px-5 py-3">Target</th>
-                          <th className="px-5 py-3">Timestamp</th>
+                          <th className="px-5 py-3">Action &amp; Outcome</th>
+                          <th className="px-5 py-3">Summary &amp; Target</th>
+                          <th className="px-5 py-3">Detailed Context</th>
+                          <th className="px-5 py-3">IP &amp; Timestamp</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-200">
-                        {overview.auditLogs.map((log) => (
-                          <tr key={log.id} className="hover:bg-slate-50/70">
-                            <td className="px-5 py-3 font-mono text-xs font-medium text-[#0B1F3A]">
-                              {log.action}
-                            </td>
-                            <td className="px-5 py-3 text-xs text-slate-600">{log.target_type}</td>
-                            <td className="px-5 py-3 text-xs text-slate-500 tabular-nums">
-                              {new Date(log.created_at).toLocaleString('en-NG')}
-                            </td>
-                          </tr>
-                        ))}
+                      <tbody className="divide-y divide-slate-200 align-top">
+                        {overview.auditLogs.map((log) => {
+                          const { summary, outcome, metadataItems } = formatAuditMetadata(log);
+                          const outcomeColor =
+                            outcome === 'SUCCESS'
+                              ? 'text-emerald-700'
+                              : outcome === 'FAILED' || outcome === 'LOCKED' || outcome === 'DENIED'
+                                ? 'text-red-700'
+                                : 'text-amber-700';
+
+                          return (
+                            <tr key={log.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3">
+                                <p className="font-mono text-xs font-semibold text-[#0B1F3A]">
+                                  {log.action}
+                                </p>
+                                <p className={`mt-0.5 text-[11px] font-semibold ${outcomeColor}`}>
+                                  {outcome}
+                                </p>
+                              </td>
+                              <td className="px-5 py-3 text-xs text-slate-700">
+                                <p className="font-medium text-slate-900">{summary}</p>
+                                <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                                  {log.target_type}
+                                  {log.target_id ? ` · ${log.target_id}` : ''}
+                                </p>
+                              </td>
+                              <td className="px-5 py-3 text-xs text-slate-600">
+                                {metadataItems.length === 0 ? (
+                                  <span className="text-slate-400">No extra details</span>
+                                ) : (
+                                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px]">
+                                    {metadataItems.slice(0, 6).map((item) => (
+                                      <span key={item.label} className="break-all">
+                                        <span className="text-slate-400">{item.label}:</span>{' '}
+                                        <span className="text-slate-800">{item.value}</span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-5 py-3 text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                                <p>{new Date(log.created_at).toLocaleString('en-NG')}</p>
+                                <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+                                  {log.ip_address || 'IP unavailable'}
+                                </p>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1052,6 +1254,24 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
           {section === 'payments' && (
             <div className="space-y-6">
+              {overview?.codePepperConfigured === false && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950"
+                >
+                  <p className="font-semibold">
+                    Action Required: CODE_PEPPER is not configured in server environment variables
+                  </p>
+                  <p className="mt-1">
+                    Without a fixed <code className="font-mono">CODE_PEPPER</code> set identically across
+                    your server environments (Vercel Project Settings → Environment Variables and local/preview
+                    Secrets), students will receive verification errors when activating codes across deployments
+                    or serverless restarts. Set <code className="font-mono">CODE_PEPPER</code>, redeploy, and
+                    click <strong>Revoke &amp; Replace</strong> for any affected unactivated students.
+                  </p>
+                </div>
+              )}
+
               {/* Record Payment Drawer/Panel */}
               {selectedPaymentStudent && (
                 <section className="rounded-xl border border-slate-200 bg-white p-6">

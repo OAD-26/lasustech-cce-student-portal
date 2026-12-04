@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Router, type Request, type Response } from 'express';
+import { Router, type Response } from 'express';
 import { getEnvConfig, getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
 import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth.ts';
@@ -12,6 +12,13 @@ import {
   isValidCceMatricNumber,
   normalizeMatricNumber,
 } from '../utils/activationCode.ts';
+import {
+  getRequestId,
+  logError,
+  logInfo,
+  logWarn,
+  writeDetailedAuditLog,
+} from '../utils/logger.ts';
 
 const router = Router();
 
@@ -42,23 +49,35 @@ function isMissingRelationOrColumn(error: { code?: string; message?: string } | 
   );
 }
 
-router.get('/status', async (_req: Request, res: Response) => {
+router.get('/status', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const envStatus = getEnvStatus();
 
   if (!envStatus.isConfigured) {
+    logWarn('setup-status', 'ENV_VARS_MISSING', {
+      requestId,
+      actorId: req.authUser?.id || null,
+      missingVars: envStatus.missingVars,
+      runtimeSource: envStatus.runtimeSource,
+    });
     res.json({
       connected: false,
       schemaReady: false,
       needsUpgradeMigration: false,
       hasAdmin: false,
       env: envStatus,
-      message: 'Supabase environment variables are not configured yet.',
+      message: `Missing environment variables in ${envStatus.runtimeSource}: ${envStatus.missingVars.join(', ')}.`,
+      requestId,
     });
     return;
   }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
+    logError('setup-status', 'SUPABASE_CLIENT_NULL', new Error('getSupabaseAdmin returned null'), {
+      requestId,
+      actorId: req.authUser?.id || null,
+    });
     res.json({
       connected: false,
       schemaReady: false,
@@ -66,6 +85,7 @@ router.get('/status', async (_req: Request, res: Response) => {
       hasAdmin: false,
       env: envStatus,
       message: 'Unable to initialize Supabase client.',
+      requestId,
     });
     return;
   }
@@ -78,6 +98,12 @@ router.get('/status', async (_req: Request, res: Response) => {
 
     if (settingsError) {
       if (isMissingRelationOrColumn(settingsError)) {
+        logWarn('setup-status', 'SCHEMA_NOT_CREATED', {
+          requestId,
+          actorId: req.authUser?.id || null,
+          pgCode: settingsError.code,
+          pgMessage: settingsError.message,
+        });
         res.json({
           connected: true,
           schemaReady: false,
@@ -86,22 +112,27 @@ router.get('/status', async (_req: Request, res: Response) => {
           env: envStatus,
           message:
             'Connected to Supabase, but database tables have not been created yet. Run the SQL migration.',
+          requestId,
         });
         return;
       }
 
+      logError('setup-status', 'SUPABASE_QUERY_FAILED', settingsError, {
+        requestId,
+        actorId: req.authUser?.id || null,
+      });
       res.json({
         connected: false,
         schemaReady: false,
         needsUpgradeMigration: false,
         hasAdmin: false,
         env: envStatus,
-        message: 'Could not reach Supabase database. Verify your SUPABASE_URL and keys.',
+        message: `Could not reach Supabase database (${settingsError.code || 'ERROR'}: ${settingsError.message}).`,
+        requestId,
       });
       return;
     }
 
-    // Verify both base profiles table and 003 upgrade columns exist
     const { error: profileColumnsError } = await supabase
       .from('profiles')
       .select('id, username, admin_code_hash, failed_login_attempts, locked_until')
@@ -117,6 +148,14 @@ router.get('/status', async (_req: Request, res: Response) => {
         isMissingRelationOrColumn(profileColumnsError) ||
         isMissingRelationOrColumn(studentColumnsError);
 
+      logWarn('setup-status', 'SCHEMA_UPGRADE_REQUIRED', {
+        requestId,
+        actorId: req.authUser?.id || null,
+        profileColumnsError: profileColumnsError?.message || null,
+        studentColumnsError: studentColumnsError?.message || null,
+        missingCol,
+      });
+
       res.json({
         connected: true,
         schemaReady: false,
@@ -126,6 +165,7 @@ router.get('/status', async (_req: Request, res: Response) => {
         message: missingCol
           ? 'Database tables exist, but migration 003_matric_and_admin_auth.sql is still required.'
           : 'Database connection succeeded, but profiles/students tables are not ready yet.',
+        requestId,
       });
       return;
     }
@@ -136,16 +176,28 @@ router.get('/status', async (_req: Request, res: Response) => {
       .eq('role', 'admin');
 
     if (adminError) {
+      logError('setup-status', 'ADMIN_COUNT_FAILED', adminError, {
+        requestId,
+        actorId: req.authUser?.id || null,
+      });
       res.json({
         connected: true,
         schemaReady: false,
         needsUpgradeMigration: false,
         hasAdmin: false,
         env: envStatus,
-        message: 'Database connection succeeded, but administrator check failed.',
+        message: `Database connection succeeded, but administrator check failed (${adminError.message}).`,
+        requestId,
       });
       return;
     }
+
+    logInfo('setup-status', 'CHECK_OK', {
+      requestId,
+      actorId: req.authUser?.id || null,
+      adminCount: adminCount || 0,
+      runtimeSource: envStatus.runtimeSource,
+    });
 
     res.json({
       connected: true,
@@ -154,9 +206,13 @@ router.get('/status', async (_req: Request, res: Response) => {
       hasAdmin: (adminCount || 0) > 0,
       env: envStatus,
       message: 'Supabase PostgreSQL and Auth are connected and ready.',
+      requestId,
     });
   } catch (err) {
-    console.error('[setup/status] unexpected error:', err instanceof Error ? err.message : err);
+    logError('setup-status', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      actorId: req.authUser?.id || null,
+    });
     res.json({
       connected: false,
       schemaReady: false,
@@ -164,31 +220,61 @@ router.get('/status', async (_req: Request, res: Response) => {
       hasAdmin: false,
       env: envStatus,
       message: 'Unexpected error checking Supabase connection.',
+      requestId,
     });
   }
 });
 
-router.get('/migration-sql', async (req: Request, res: Response) => {
+router.get('/migration-sql', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const requested = req.query.file === '003' ? '003_matric_and_admin_auth.sql' : '001_initial_schema.sql';
+  const migrationsDir = path.resolve(process.cwd(), 'supabase', 'migrations');
+  const sqlPath = path.resolve(migrationsDir, requested);
+
   try {
-    const requested = req.query.file === '003' ? '003_matric_and_admin_auth.sql' : '001_initial_schema.sql';
-    const migrationsDir = path.resolve(process.cwd(), 'supabase', 'migrations');
-    const sqlPath = path.resolve(migrationsDir, requested);
     if (!sqlPath.startsWith(migrationsDir + path.sep)) {
-      res.status(400).json({ error: 'Invalid migration file path.' });
+      logWarn('setup-migration-sql', 'INVALID_PATH_ATTEMPT', {
+        requestId,
+        actorId: req.authUser?.id || null,
+        requestedFile: req.query.file || null,
+      });
+      res.status(400).json({ error: 'Invalid migration file path.', requestId });
       return;
     }
+
     const sql = await fs.readFile(sqlPath, 'utf8');
-    res.json({ filename: requested, sql });
-  } catch {
-    res.status(500).json({ error: 'Unable to load database migration script.' });
+    logInfo('setup-migration-sql', 'MIGRATION_SQL_READ', {
+      requestId,
+      actorId: req.authUser?.id || null,
+      filename: requested,
+      bytes: sql.length,
+    });
+    res.json({ filename: requested, sql, requestId });
+  } catch (err) {
+    logError('setup-migration-sql', 'MIGRATION_FILE_READ_FAILED', err, {
+      requestId,
+      actorId: req.authUser?.id || null,
+      filename: requested,
+      resolvedPath: sqlPath,
+    });
+    res.status(500).json({ error: 'Unable to load database migration script.', requestId });
   }
 });
 
-router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Response) => {
+router.post('/bootstrap-admin', authRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+
   try {
     const supabase = getSupabaseAdmin();
     if (!supabase) {
-      res.status(500).json({ error: 'Connect Supabase credentials before creating an administrator.' });
+      logError('setup-bootstrap', 'SUPABASE_UNCONFIGURED', new Error('Supabase client unavailable'), {
+        requestId,
+        actorId: req.authUser?.id || null,
+      });
+      res.status(500).json({
+        error: 'Connect Supabase credentials before creating an administrator.',
+        requestId,
+      });
       return;
     }
 
@@ -209,7 +295,11 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
       typeof surname !== 'string' ||
       typeof adminActivationCode !== 'string'
     ) {
-      res.status(400).json({ error: 'All required administrator fields must be provided.' });
+      logWarn('setup-bootstrap', 'VALIDATION_MISSING_FIELDS', {
+        requestId,
+        actorId: req.authUser?.id || null,
+      });
+      res.status(400).json({ error: 'All required administrator fields must be provided.', requestId });
       return;
     }
 
@@ -220,27 +310,45 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     const cleanCode = adminActivationCode.trim();
 
     if (!/^[A-Za-z0-9_-]{3,32}$/.test(cleanUsername)) {
+      logWarn('setup-bootstrap', 'VALIDATION_INVALID_USERNAME', {
+        requestId,
+        actorId: req.authUser?.id || null,
+        username: cleanUsername,
+      });
       res.status(400).json({
         error: 'Username must be 3–32 characters using letters, numbers, underscores, or hyphens.',
+        requestId,
       });
       return;
     }
 
     if (!isValidCceMatricNumber(cleanMatric)) {
+      logWarn('setup-bootstrap', 'VALIDATION_INVALID_MATRIC', {
+        requestId,
+        actorId: req.authUser?.id || null,
+        matricNumber: cleanMatric,
+      });
       res.status(400).json({
         error: 'Matriculation number must be a 12-digit CCE number starting with 260403010.',
+        requestId,
       });
       return;
     }
 
     if (!cleanFirstName || !cleanSurname) {
-      res.status(400).json({ error: 'First name and surname cannot be empty.' });
+      logWarn('setup-bootstrap', 'VALIDATION_EMPTY_NAME', { requestId });
+      res.status(400).json({ error: 'First name and surname cannot be empty.', requestId });
       return;
     }
 
     if (cleanCode.length < 12) {
+      logWarn('setup-bootstrap', 'VALIDATION_WEAK_ADMIN_CODE', {
+        requestId,
+        codeLength: cleanCode.length,
+      });
       res.status(400).json({
         error: 'Administrator activation code must be at least 12 characters long.',
+        requestId,
       });
       return;
     }
@@ -248,17 +356,43 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     const cfg = getEnvConfig();
     if (cfg.adminBootstrapKey) {
       if (typeof bootstrapKey !== 'string' || !bootstrapKey.trim()) {
-        res.status(401).json({ error: 'Enter your ADMIN_BOOTSTRAP_KEY to create the first administrator.' });
+        logWarn('setup-bootstrap', 'BOOTSTRAP_KEY_MISSING', {
+          requestId,
+          actorId: req.authUser?.id || null,
+        });
+        res.status(401).json({
+          error: 'Enter your ADMIN_BOOTSTRAP_KEY to create the first administrator.',
+          requestId,
+        });
         return;
       }
       if (!safeCompare(bootstrapKey.trim(), cfg.adminBootstrapKey)) {
-        // Use 401 instead of 403 so nginx proxy does not replace JSON with forbidden.html
-        res.status(401).json({ error: 'Invalid administrator setup key (ADMIN_BOOTSTRAP_KEY).' });
+        logWarn('setup-bootstrap', 'BOOTSTRAP_KEY_MISMATCH', {
+          requestId,
+          actorId: req.authUser?.id || null,
+          targetUsername: cleanUsername,
+          targetMatric: cleanMatric,
+        });
+        await writeDetailedAuditLog(supabase, {
+          req,
+          actorId: req.authUser?.id || null,
+          action: 'ADMIN_BOOTSTRAP_DENIED',
+          targetType: 'profile',
+          outcome: 'DENIED',
+          summary: `Admin bootstrap rejected due to invalid ADMIN_BOOTSTRAP_KEY for ${cleanUsername} (${cleanMatric}).`,
+          details: { reason: 'BOOTSTRAP_KEY_MISMATCH', targetUsername: cleanUsername, targetMatric: cleanMatric },
+        });
+        res.status(401).json({
+          error: 'Invalid administrator setup key (ADMIN_BOOTSTRAP_KEY).',
+          requestId,
+        });
         return;
       }
       if (safeCompare(cleanCode, cfg.adminBootstrapKey)) {
+        logWarn('setup-bootstrap', 'ADMIN_CODE_SAME_AS_BOOTSTRAP_KEY', { requestId });
         res.status(400).json({
           error: 'Administrator activation code must be different from ADMIN_BOOTSTRAP_KEY.',
+          requestId,
         });
         return;
       }
@@ -268,43 +402,52 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     if (typeof recoveryEmail === 'string' && recoveryEmail.trim()) {
       const trimmed = recoveryEmail.trim().toLowerCase();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-        res.status(400).json({ error: 'Please enter a valid optional recovery email.' });
+        res.status(400).json({ error: 'Please enter a valid optional recovery email.', requestId });
         return;
       }
       cleanEmail = trimmed;
     }
 
-    // Verify required schema columns exist before creating Auth user
     const { error: schemaCheckErr } = await supabase
       .from('profiles')
       .select('id, username, admin_code_hash, failed_login_attempts, locked_until')
       .limit(1);
 
     if (schemaCheckErr) {
-      console.error('[setup/bootstrap-admin] schema check error:', schemaCheckErr.code, schemaCheckErr.message);
+      logError('setup-bootstrap', 'SCHEMA_CHECK_FAILED', schemaCheckErr, { requestId });
       res.status(400).json({
         error: isMissingRelationOrColumn(schemaCheckErr)
           ? 'Database schema needs updating. Run supabase/migrations/003_matric_and_admin_auth.sql in Supabase SQL Editor first.'
           : `Database check failed: ${schemaCheckErr.message}`,
+        requestId,
       });
       return;
     }
 
-    // Ensure zero admins exist before allowing bootstrap (safe retry / idempotency guard)
     const { count: existingAdmins, error: countError } = await supabase
       .from('profiles')
       .select('id', { count: 'exact', head: true })
       .eq('role', 'admin');
 
     if (countError) {
-      console.error('[setup/bootstrap-admin] count error:', countError.code, countError.message);
-      res.status(400).json({ error: `Unable to check existing administrators: ${countError.message}` });
+      logError('setup-bootstrap', 'ADMIN_COUNT_FAILED', countError, { requestId });
+      res.status(400).json({
+        error: `Unable to check existing administrators: ${countError.message}`,
+        requestId,
+      });
       return;
     }
 
     if ((existingAdmins || 0) > 0) {
+      logWarn('setup-bootstrap', 'ALREADY_EXISTS_CONFLICT', {
+        requestId,
+        actorId: req.authUser?.id || null,
+        existingAdmins,
+        attemptedUsername: cleanUsername,
+      });
       res.status(409).json({
         error: 'An administrator account already exists. Sign in via the Administrator Login page.',
+        requestId,
       });
       return;
     }
@@ -313,8 +456,6 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     const randomAuthPassword = crypto.randomBytes(32).toString('hex');
     const codeHash = hashAdminActivationCode(cleanCode);
 
-    // Create user in Supabase Auth; if an orphaned auth user remained from an interrupted attempt
-    // while zero admin profiles exist, clean it up safely before retrying.
     let createdUserId: string | null = null;
     const { data: createdAuth, error: createError } = await supabase.auth.admin.createUser({
       email: internalAdminEmail,
@@ -332,6 +473,10 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     if (createError) {
       const msg = (createError.message || '').toLowerCase();
       if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+        logWarn('setup-bootstrap', 'ORPHAN_AUTH_CLEANUP_ATTEMPT', {
+          requestId,
+          internalAdminEmail,
+        });
         const { data: userList } = await supabase.auth.admin.listUsers({ page: 1, perPage: 200 });
         const orphan = userList?.users?.find(
           (u) => (u.email || '').toLowerCase() === internalAdminEmail.toLowerCase(),
@@ -358,9 +503,13 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
               },
             });
             if (retryRes.error || !retryRes.data.user) {
-              console.error('[setup/bootstrap-admin] auth retry error:', retryRes.error?.message);
+              logError('setup-bootstrap', 'AUTH_RETRY_FAILED', retryRes.error, {
+                requestId,
+                internalAdminEmail,
+              });
               res.status(400).json({
                 error: retryRes.error?.message || 'Could not create administrator auth user.',
+                requestId,
               });
               return;
             }
@@ -370,9 +519,13 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
       }
 
       if (!createdUserId) {
-        console.error('[setup/bootstrap-admin] auth createUser error:', createError.message);
+        logError('setup-bootstrap', 'AUTH_CREATE_USER_FAILED', createError, {
+          requestId,
+          internalAdminEmail,
+        });
         res.status(400).json({
           error: createError.message || 'Could not create administrator auth user.',
+          requestId,
         });
         return;
       }
@@ -381,7 +534,10 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     }
 
     if (!createdUserId) {
-      res.status(500).json({ error: 'Administrator auth user was not returned by Supabase.' });
+      logError('setup-bootstrap', 'NO_CREATED_USER_ID', new Error('User ID missing after Auth creation'), {
+        requestId,
+      });
+      res.status(500).json({ error: 'Administrator auth user was not returned by Supabase.', requestId });
       return;
     }
 
@@ -398,15 +554,22 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
     });
 
     if (profileError) {
-      console.error('[setup/bootstrap-admin] profile insert error:', profileError.code, profileError.message);
-      await supabase.auth.admin.deleteUser(createdUserId).catch(() => {});
+      logError('setup-bootstrap', 'PROFILE_INSERT_FAILED', profileError, {
+        requestId,
+        createdUserId,
+        username: cleanUsername,
+        matricNumber: cleanMatric,
+      });
+      await supabase.auth.admin.deleteUser(createdUserId).catch((delErr) => {
+        logError('setup-bootstrap', 'ROLLBACK_DELETE_USER_FAILED', delErr, { requestId, createdUserId });
+      });
       res.status(500).json({
         error: `Failed to create administrator profile record: ${profileError.message}`,
+        requestId,
       });
       return;
     }
 
-    // Confirm persisted admin profile in DB
     const { data: confirmedProfile } = await supabase
       .from('profiles')
       .select('id, role, username, matric_number')
@@ -415,27 +578,48 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: Request, res: Respo
       .maybeSingle();
 
     if (!confirmedProfile) {
+      logError('setup-bootstrap', 'PROFILE_CONFIRM_MISSING', new Error('Inserted admin profile not found'), {
+        requestId,
+        createdUserId,
+      });
       await supabase.auth.admin.deleteUser(createdUserId).catch(() => {});
-      res.status(500).json({ error: 'Administrator profile could not be verified after saving.' });
+      res.status(500).json({ error: 'Administrator profile could not be verified after saving.', requestId });
       return;
     }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: createdUserId,
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: createdUserId,
       action: 'ADMIN_BOOTSTRAPPED',
-      target_type: 'profile',
-      target_id: createdUserId,
-      details: { username: cleanUsername, matric_number: cleanMatric },
-      ip_address: req.ip || null,
+      targetType: 'profile',
+      targetId: createdUserId,
+      outcome: 'SUCCESS',
+      summary: `Administrator ${cleanUsername} (${cleanFirstName} ${cleanSurname}, ${cleanMatric}) provisioned.`,
+      details: {
+        username: cleanUsername,
+        matric_number: cleanMatric,
+        first_name: cleanFirstName,
+        surname: cleanSurname,
+        hasRecoveryEmail: Boolean(cleanEmail),
+      },
+    });
+
+    logInfo('setup-bootstrap', 'ADMIN_BOOTSTRAPPED', {
+      requestId,
+      createdUserId,
+      username: cleanUsername,
+      matricNumber: cleanMatric,
     });
 
     res.status(201).json({
       message: 'First administrator account created successfully. You can now sign in via Administrator Login.',
+      requestId,
     });
   } catch (err) {
-    console.error('[setup/bootstrap-admin] unhandled error:', err instanceof Error ? err.message : err);
+    logError('setup-bootstrap', 'UNHANDLED_EXCEPTION', err, { requestId });
     res.status(500).json({
       error: err instanceof Error ? `Server error: ${err.message}` : 'Unexpected error creating administrator account.',
+      requestId,
     });
   }
 });

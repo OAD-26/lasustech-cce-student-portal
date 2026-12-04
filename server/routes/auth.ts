@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
-import { getEnvConfig } from '../config/env.ts';
+import { getEnvConfig, getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin, getSupabasePublic } from '../config/supabase.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { authRateLimiter } from '../middleware/rateLimit.ts';
@@ -19,6 +19,14 @@ import {
   normalizeMatricNumber,
   normalizeSurname,
 } from '../utils/activationCode.ts';
+import {
+  getClientIp,
+  getRequestId,
+  logError,
+  logInfo,
+  logWarn,
+  writeDetailedAuditLog,
+} from '../utils/logger.ts';
 
 const router = Router();
 
@@ -38,10 +46,23 @@ function safeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-async function verifyStudentIdentityRecord(matricNumber: string, surname: string) {
+async function verifyStudentIdentityRecord(
+  req: Request,
+  matricNumber: string,
+  surname: string,
+) {
+  const requestId = getRequestId(req);
+  const ip = getClientIp(req);
   const supabase = getSupabaseAdmin();
+
   if (!supabase) {
-    console.error('[auth/student] Supabase environment variables are missing or invalid.');
+    const envStatus = getEnvStatus();
+    logError('auth-student-verify-identity', 'SUPABASE_UNCONFIGURED', new Error('Supabase client unavailable'), {
+      requestId,
+      ip,
+      missingVars: envStatus.missingVars,
+      runtimeSource: envStatus.runtimeSource,
+    });
     return {
       ok: false as const,
       status: 500,
@@ -53,6 +74,13 @@ async function verifyStudentIdentityRecord(matricNumber: string, surname: string
   const cleanSurname = normalizeSurname(surname);
 
   if (!isValidStudentMatricNumber(normalizedMatric) || !cleanSurname) {
+    logWarn('auth-student-verify-identity', 'INVALID_INPUT_FORMAT', {
+      requestId,
+      ip,
+      matricValid: isValidStudentMatricNumber(normalizedMatric),
+      providedMatric: normalizedMatric || null,
+      surnameProvided: Boolean(cleanSurname),
+    });
     return { ok: false as const, status: 400, error: GENERIC_STUDENT_VERIFY_ERROR };
   }
 
@@ -64,24 +92,111 @@ async function verifyStudentIdentityRecord(matricNumber: string, surname: string
     .eq('matric_number', normalizedMatric)
     .maybeSingle();
 
-  if (studentErr || !student) {
+  if (studentErr) {
+    logError('auth-student-verify-identity', 'STUDENT_QUERY_FAILED', studentErr, {
+      requestId,
+      ip,
+      matricNumber: normalizedMatric,
+    });
+    return { ok: false as const, status: 500, error: GENERIC_STUDENT_VERIFY_ERROR };
+  }
+
+  if (!student) {
+    logWarn('auth-student-verify-identity', 'STUDENT_NOT_FOUND', {
+      requestId,
+      ip,
+      matricNumber: normalizedMatric,
+    });
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: null,
+      action: 'STUDENT_VERIFY_IDENTITY_FAILED',
+      targetType: 'student',
+      outcome: 'FAILED',
+      summary: `Identity verification failed: matric ${normalizedMatric} was not found in uploaded student registry.`,
+      details: { reason: 'STUDENT_NOT_FOUND', matricNumber: normalizedMatric },
+    });
     return { ok: false as const, status: 400, error: GENERIC_STUDENT_VERIFY_ERROR };
   }
 
   if (normalizeSurname(student.surname) !== cleanSurname) {
+    logWarn('auth-student-verify-identity', 'SURNAME_MISMATCH', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+    });
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: null,
+      action: 'STUDENT_VERIFY_IDENTITY_FAILED',
+      targetType: 'student',
+      targetId: student.id,
+      outcome: 'FAILED',
+      summary: `Identity verification failed for ${normalizedMatric}: surname did not match registry record.`,
+      details: { reason: 'SURNAME_MISMATCH', matricNumber: normalizedMatric },
+    });
     return { ok: false as const, status: 400, error: GENERIC_STUDENT_VERIFY_ERROR };
   }
 
   if (!isCivilEngineeringDepartment(student.department) || student.level !== 100) {
+    logWarn('auth-student-verify-identity', 'DEPARTMENT_OR_LEVEL_INELIGIBLE', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      department: student.department,
+      level: student.level,
+    });
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: null,
+      action: 'STUDENT_VERIFY_IDENTITY_FAILED',
+      targetType: 'student',
+      targetId: student.id,
+      outcome: 'DENIED',
+      summary: `Identity verification denied for ${normalizedMatric}: ineligible department (${student.department}) or level (${student.level}).`,
+      details: {
+        reason: 'DEPARTMENT_OR_LEVEL_INELIGIBLE',
+        matricNumber: normalizedMatric,
+        department: student.department,
+        level: student.level,
+      },
+    });
     return { ok: false as const, status: 400, error: GENERIC_STUDENT_VERIFY_ERROR };
   }
 
   if (student.payment_status !== 'PAID' || student.activation_status !== 'NOT_ACTIVATED') {
+    const reason =
+      student.payment_status !== 'PAID' ? 'CLASS_DUES_NOT_PAID' : 'ACCOUNT_NOT_IN_NOT_ACTIVATED_STATE';
+    logWarn('auth-student-verify-identity', reason, {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      paymentStatus: student.payment_status,
+      activationStatus: student.activation_status,
+    });
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: null,
+      action: 'STUDENT_VERIFY_IDENTITY_FAILED',
+      targetType: 'student',
+      targetId: student.id,
+      outcome: 'DENIED',
+      summary: `Identity verification denied for ${normalizedMatric}: payment=${student.payment_status}, activation=${student.activation_status}.`,
+      details: {
+        reason,
+        matricNumber: normalizedMatric,
+        paymentStatus: student.payment_status,
+        activationStatus: student.activation_status,
+      },
+    });
     return { ok: false as const, status: 400, error: GENERIC_STUDENT_VERIFY_ERROR };
   }
 
   // Require an active, unused, non-expired activation code issued for this student
-  const { data: activeCode } = await supabase
+  const { data: activeCode, error: codeLookupErr } = await supabase
     .from('activation_codes')
     .select('id, expires_at')
     .eq('student_id', student.id)
@@ -92,26 +207,90 @@ async function verifyStudentIdentityRecord(matricNumber: string, surname: string
     .limit(1)
     .maybeSingle();
 
+  if (codeLookupErr) {
+    logError('auth-student-verify-identity', 'ACTIVATION_CODE_QUERY_FAILED', codeLookupErr, {
+      requestId,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+    });
+    return { ok: false as const, status: 500, error: GENERIC_STUDENT_VERIFY_ERROR };
+  }
+
   if (!activeCode || new Date(activeCode.expires_at).getTime() <= Date.now()) {
+    const reason = !activeCode ? 'NO_ACTIVE_CODE_ISSUED' : 'ACTIVE_CODE_EXPIRED';
+    logWarn('auth-student-verify-identity', reason, {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      expiresAt: activeCode?.expires_at || null,
+    });
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: null,
+      action: 'STUDENT_VERIFY_IDENTITY_FAILED',
+      targetType: 'student',
+      targetId: student.id,
+      outcome: 'DENIED',
+      summary: `Identity verification denied for ${normalizedMatric}: ${!activeCode ? 'no unused activation code has been generated yet' : 'issued activation code has expired'}.`,
+      details: {
+        reason,
+        matricNumber: normalizedMatric,
+        expiresAt: activeCode?.expires_at || null,
+      },
+    });
     return { ok: false as const, status: 400, error: GENERIC_STUDENT_VERIFY_ERROR };
   }
+
+  logInfo('auth-student-verify-identity', 'IDENTITY_ELIGIBLE', {
+    requestId,
+    ip,
+    studentId: student.id,
+    matricNumber: normalizedMatric,
+  });
 
   return { ok: true as const, student };
 }
 
 async function verifyActivationEligibility(
+  req: Request,
   matricNumber: string,
   surname: string,
   rawCode: string,
   codeType: 'ACTIVATION' | 'RECOVERY',
 ) {
+  const requestId = getRequestId(req);
+  const ip = getClientIp(req);
   const supabase = getSupabaseAdmin();
+
   if (!supabase) {
-    console.error('[auth/student] Supabase environment variables are missing or invalid.');
+    const envStatus = getEnvStatus();
+    logError('auth-student-verify-code', 'SUPABASE_UNCONFIGURED', new Error('Supabase client unavailable'), {
+      requestId,
+      ip,
+      codeType,
+      missingVars: envStatus.missingVars,
+    });
     return {
       ok: false as const,
       status: 500,
       error: 'Student activation is temporarily unavailable. Please contact your class administrator.',
+    };
+  }
+
+  const envCfg = getEnvConfig();
+  if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+    logError(
+      'auth-student-verify-code',
+      'CODE_PEPPER_MISSING_ON_VERCEL',
+      new Error('CODE_PEPPER is not configured in Vercel environment variables'),
+      { requestId, ip, codeType },
+    );
+    return {
+      ok: false as const,
+      status: 503,
+      error:
+        'Activation code verification is temporarily unavailable because CODE_PEPPER is not configured on the server. Ask your class administrator to set CODE_PEPPER in Vercel Environment Variables, redeploy, and issue a replacement code.',
     };
   }
 
@@ -124,6 +303,14 @@ async function verifyActivationEligibility(
     !cleanSurname ||
     !isValidActivationCodeFormat(normalizedCode)
   ) {
+    logWarn('auth-student-verify-code', 'INVALID_FORMAT', {
+      requestId,
+      ip,
+      codeType,
+      matricValid: isValidStudentMatricNumber(normalizedMatric),
+      surnameProvided: Boolean(cleanSurname),
+      codeFormatValid: isValidActivationCodeFormat(normalizedCode),
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
@@ -135,27 +322,78 @@ async function verifyActivationEligibility(
     .eq('matric_number', normalizedMatric)
     .maybeSingle();
 
-  if (studentErr || !student) {
+  if (studentErr) {
+    logError('auth-student-verify-code', 'STUDENT_QUERY_FAILED', studentErr, {
+      requestId,
+      matricNumber: normalizedMatric,
+      codeType,
+    });
+    return { ok: false as const, status: 500, error: GENERIC_ACTIVATION_ERROR };
+  }
+
+  if (!student) {
+    logWarn('auth-student-verify-code', 'STUDENT_NOT_FOUND', {
+      requestId,
+      ip,
+      matricNumber: normalizedMatric,
+      codeType,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   if (normalizeSurname(student.surname) !== cleanSurname) {
+    logWarn('auth-student-verify-code', 'SURNAME_MISMATCH', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      codeType,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   if (!isCivilEngineeringDepartment(student.department) || student.level !== 100) {
+    logWarn('auth-student-verify-code', 'DEPARTMENT_OR_LEVEL_INELIGIBLE', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      department: student.department,
+      level: student.level,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   if (student.payment_status !== 'PAID') {
+    logWarn('auth-student-verify-code', 'CLASS_DUES_NOT_PAID', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      paymentStatus: student.payment_status,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   if (codeType === 'ACTIVATION' && student.activation_status !== 'NOT_ACTIVATED') {
+    logWarn('auth-student-verify-code', 'ALREADY_ACTIVATED_OR_SUSPENDED', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      activationStatus: student.activation_status,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   if (codeType === 'RECOVERY' && (student.activation_status !== 'ACTIVATED' || !student.user_id)) {
+    logWarn('auth-student-verify-code', 'NOT_ELIGIBLE_FOR_RECOVERY', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      activationStatus: student.activation_status,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
@@ -170,24 +408,104 @@ async function verifyActivationEligibility(
     .limit(1)
     .maybeSingle();
 
-  if (codeErr || !codeRecord) {
+  if (codeErr) {
+    logError('auth-student-verify-code', 'CODE_LOOKUP_FAILED', codeErr, {
+      requestId,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      codeType,
+    });
+    return { ok: false as const, status: 500, error: GENERIC_ACTIVATION_ERROR };
+  }
+
+  if (!codeRecord) {
+    logWarn('auth-student-verify-code', 'NO_UNUSED_CODE_FOUND', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      codeType,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   if (new Date(codeRecord.expires_at).getTime() <= Date.now()) {
+    logWarn('auth-student-verify-code', 'CODE_EXPIRED', {
+      requestId,
+      ip,
+      studentId: student.id,
+      codeId: codeRecord.id,
+      expiresAt: codeRecord.expires_at,
+      codeType,
+    });
     return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
   }
 
   const suppliedHash = hashActivationCode(normalizedCode);
   if (!safeStringEqual(suppliedHash, codeRecord.code_hash)) {
     const nextAttempts = (codeRecord.failed_attempts || 0) + 1;
+    const autoRevoked = nextAttempts >= MAX_ACTIVATION_FAILED_ATTEMPTS;
     const updateFields: Record<string, unknown> = { failed_attempts: nextAttempts };
-    if (nextAttempts >= MAX_ACTIVATION_FAILED_ATTEMPTS) {
+    if (autoRevoked) {
       updateFields.revoked_at = new Date().toISOString();
     }
-    await supabase.from('activation_codes').update(updateFields).eq('id', codeRecord.id);
-    return { ok: false as const, status: 400, error: GENERIC_ACTIVATION_ERROR };
+    const { error: updateErr } = await supabase
+      .from('activation_codes')
+      .update(updateFields)
+      .eq('id', codeRecord.id);
+
+    if (updateErr) {
+      logError('auth-student-verify-code', 'FAILED_ATTEMPT_UPDATE_ERROR', updateErr, {
+        requestId,
+        codeId: codeRecord.id,
+      });
+    }
+
+    logWarn('auth-student-verify-code', autoRevoked ? 'CODE_AUTO_REVOKED' : 'CODE_HASH_MISMATCH', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: normalizedMatric,
+      codeId: codeRecord.id,
+      codeType,
+      failedAttempts: nextAttempts,
+      autoRevoked,
+    });
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: null,
+      action: autoRevoked ? 'ACTIVATION_CODE_AUTO_REVOKED' : 'ACTIVATION_CODE_VERIFICATION_FAILED',
+      targetType: 'activation_code',
+      targetId: codeRecord.id,
+      outcome: autoRevoked ? 'REVOKED' : 'FAILED',
+      summary: `${codeType} code verification failed for ${normalizedMatric} (attempt ${nextAttempts}/${MAX_ACTIVATION_FAILED_ATTEMPTS}${autoRevoked ? ' — code auto-revoked' : ''}).`,
+      details: {
+        reason: 'CODE_HASH_MISMATCH',
+        matricNumber: normalizedMatric,
+        codeType,
+        failedAttempts: nextAttempts,
+        autoRevoked,
+      },
+    });
+
+    return {
+      ok: false as const,
+      status: 400,
+      error: autoRevoked
+        ? 'This activation code has been revoked after 5 failed attempts. Ask your class administrator to click Revoke & Replace to issue a new code.'
+        : GENERIC_ACTIVATION_ERROR,
+    };
   }
+
+  logInfo('auth-student-verify-code', 'CODE_VERIFIED', {
+    requestId,
+    ip,
+    studentId: student.id,
+    matricNumber: normalizedMatric,
+    codeId: codeRecord.id,
+    codeType,
+  });
 
   return { ok: true as const, student, codeRecord };
 }
@@ -197,12 +515,21 @@ async function verifyActivationEligibility(
  * Server-stored Administrator Activation Code, with rate limiting & temporary lockout.
  */
 router.post('/admin/login', authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
+  const ip = getClientIp(req);
   const supabaseAdmin = getSupabaseAdmin();
   const supabasePublic = getSupabasePublic();
 
   if (!supabaseAdmin || !supabasePublic) {
+    const envStatus = getEnvStatus();
+    logError('auth-admin-login', 'SUPABASE_UNCONFIGURED', new Error('Supabase clients unavailable'), {
+      requestId,
+      ip,
+      missingVars: envStatus.missingVars,
+    });
     res.status(500).json({
       error: 'Database authentication is not configured yet. Please complete Supabase setup first.',
+      requestId,
     });
     return;
   }
@@ -218,8 +545,10 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
     !surname.trim() ||
     !adminActivationCode.trim()
   ) {
+    logWarn('auth-admin-login', 'MISSING_CREDENTIALS', { requestId, ip });
     res.status(400).json({
       error: 'Username, matriculation number, surname, and administrator activation code are all required.',
+      requestId,
     });
     return;
   }
@@ -230,12 +559,17 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
   const cleanAdminCode = adminActivationCode.trim();
 
   if (!isValidCceMatricNumber(cleanMatric)) {
-    res.status(401).json({ error: GENERIC_ADMIN_LOGIN_ERROR });
+    logWarn('auth-admin-login', 'INVALID_MATRIC_FORMAT', {
+      requestId,
+      ip,
+      username: cleanUsername,
+      matricNumber: cleanMatric,
+    });
+    res.status(401).json({ error: GENERIC_ADMIN_LOGIN_ERROR, requestId });
     return;
   }
 
   try {
-    // Look up admin profile explicitly assigned role = 'admin' in PostgreSQL
     const { data: adminProfile, error: profileErr } = await supabaseAdmin
       .from('profiles')
       .select(
@@ -245,20 +579,45 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
       .ilike('username', cleanUsername)
       .maybeSingle();
 
-    if (profileErr || !adminProfile || !adminProfile.is_active) {
-      res.status(401).json({ error: GENERIC_ADMIN_LOGIN_ERROR });
+    if (profileErr) {
+      logError('auth-admin-login', 'PROFILE_QUERY_FAILED', profileErr, {
+        requestId,
+        ip,
+        username: cleanUsername,
+      });
+      res.status(500).json({ error: 'Unable to sign in right now. Please try again.', requestId });
       return;
     }
 
-    // Check temporary account lockout
+    if (!adminProfile || !adminProfile.is_active) {
+      logWarn('auth-admin-login', 'ADMIN_NOT_FOUND_OR_INACTIVE', {
+        requestId,
+        ip,
+        username: cleanUsername,
+        matricNumber: cleanMatric,
+        profileFound: Boolean(adminProfile),
+        isActive: adminProfile?.is_active ?? null,
+      });
+      res.status(401).json({ error: GENERIC_ADMIN_LOGIN_ERROR, requestId });
+      return;
+    }
+
     if (adminProfile.locked_until && new Date(adminProfile.locked_until).getTime() > Date.now()) {
+      logWarn('auth-admin-login', 'ACCOUNT_LOCKED', {
+        requestId,
+        ip,
+        adminId: adminProfile.id,
+        username: adminProfile.username,
+        lockedUntil: adminProfile.locked_until,
+      });
       res.status(429).json({
         error: `Administrator login is temporarily locked due to repeated failed attempts. Try again after ${new Date(adminProfile.locked_until).toLocaleTimeString('en-NG')}.`,
+        requestId,
       });
       return;
     }
 
-    const recordFailedAttempt = async () => {
+    const recordFailedAttempt = async (reason: string) => {
       const nextAttempts = (adminProfile.failed_login_attempts || 0) + 1;
       const shouldLock = nextAttempts >= MAX_ADMIN_FAILED_LOGIN_ATTEMPTS;
       const lockedUntil = shouldLock
@@ -274,34 +633,52 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
         })
         .eq('id', adminProfile.id);
 
-      await supabaseAdmin.from('audit_logs').insert({
-        actor_id: adminProfile.id,
+      logWarn('auth-admin-login', shouldLock ? 'ADMIN_LOGIN_LOCKED' : 'ADMIN_LOGIN_FAILED', {
+        requestId,
+        ip,
+        adminId: adminProfile.id,
+        username: adminProfile.username,
+        reason,
+        attempts: nextAttempts,
+        lockedUntil,
+      });
+
+      await writeDetailedAuditLog(supabaseAdmin, {
+        req,
+        actorId: adminProfile.id,
         action: shouldLock ? 'ADMIN_LOGIN_LOCKED' : 'ADMIN_LOGIN_FAILED',
-        target_type: 'profile',
-        target_id: adminProfile.id,
-        details: { attempts: nextAttempts },
-        ip_address: req.ip || null,
+        targetType: 'profile',
+        targetId: adminProfile.id,
+        outcome: shouldLock ? 'LOCKED' : 'FAILED',
+        summary: `Administrator login ${shouldLock ? 'locked' : 'failed'} for ${adminProfile.username} (${reason}, attempt ${nextAttempts}/${MAX_ADMIN_FAILED_LOGIN_ATTEMPTS}).`,
+        details: {
+          username: adminProfile.username,
+          reason,
+          attempts: nextAttempts,
+          lockedUntil,
+        },
       });
 
       if (shouldLock) {
         res.status(429).json({
           error: `Too many failed login attempts. Administrator access is locked for ${ADMIN_LOCKOUT_MINUTES} minutes.`,
+          requestId,
         });
       } else {
-        res.status(401).json({ error: GENERIC_ADMIN_LOGIN_ERROR });
+        res.status(401).json({ error: GENERIC_ADMIN_LOGIN_ERROR, requestId });
       }
     };
 
-    // Verify matriculation number & surname strictly on the server
-    if (
-      normalizeMatricNumber(adminProfile.matric_number || '') !== cleanMatric ||
-      normalizeSurname(adminProfile.surname || '') !== cleanSurname
-    ) {
-      await recordFailedAttempt();
+    if (normalizeMatricNumber(adminProfile.matric_number || '') !== cleanMatric) {
+      await recordFailedAttempt('MATRIC_NUMBER_MISMATCH');
       return;
     }
 
-    // Verify administrator activation code against server env secret (if set) OR DB hash
+    if (normalizeSurname(adminProfile.surname || '') !== cleanSurname) {
+      await recordFailedAttempt('SURNAME_MISMATCH');
+      return;
+    }
+
     const cfg = getEnvConfig();
     let codeMatches = false;
     if (cfg.adminActivationCode) {
@@ -314,27 +691,33 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
     }
 
     if (!codeMatches) {
-      await recordFailedAttempt();
+      await recordFailedAttempt('ADMIN_ACTIVATION_CODE_MISMATCH');
       return;
     }
 
-    // Retrieve Supabase Auth user email for this verified admin profile
     const { data: authUserData, error: authUserErr } = await supabaseAdmin.auth.admin.getUserById(
       adminProfile.id,
     );
     if (authUserErr || !authUserData.user?.email) {
-      res.status(500).json({ error: 'Administrator auth identity could not be resolved.' });
+      logError('auth-admin-login', 'ADMIN_AUTH_USER_LOOKUP_FAILED', authUserErr || new Error('Missing user email'), {
+        requestId,
+        adminId: adminProfile.id,
+      });
+      res.status(500).json({ error: 'Administrator auth identity could not be resolved.', requestId });
       return;
     }
 
-    // Mint a genuine Supabase Auth session for this verified admin
     const { data: linkData, error: linkErr } = await supabaseAdmin.auth.admin.generateLink({
       type: 'magiclink',
       email: authUserData.user.email,
     });
 
     if (linkErr || !linkData?.properties?.hashed_token) {
-      res.status(500).json({ error: 'Unable to issue administrator session.' });
+      logError('auth-admin-login', 'ADMIN_MAGICLINK_FAILED', linkErr || new Error('No hashed_token returned'), {
+        requestId,
+        adminId: adminProfile.id,
+      });
+      res.status(500).json({ error: 'Unable to issue administrator session.', requestId });
       return;
     }
 
@@ -344,11 +727,14 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
     });
 
     if (otpErr || !otpData.session) {
-      res.status(500).json({ error: 'Unable to verify administrator session token.' });
+      logError('auth-admin-login', 'ADMIN_VERIFY_OTP_FAILED', otpErr || new Error('No session returned'), {
+        requestId,
+        adminId: adminProfile.id,
+      });
+      res.status(500).json({ error: 'Unable to verify administrator session token.', requestId });
       return;
     }
 
-    // Reset failed attempts on successful login
     await supabaseAdmin
       .from('profiles')
       .update({
@@ -358,13 +744,27 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
       })
       .eq('id', adminProfile.id);
 
-    await supabaseAdmin.from('audit_logs').insert({
-      actor_id: adminProfile.id,
+    await writeDetailedAuditLog(supabaseAdmin, {
+      req,
+      actorId: adminProfile.id,
       action: 'ADMIN_LOGIN',
-      target_type: 'profile',
-      target_id: adminProfile.id,
-      details: { username: adminProfile.username, matric_number: adminProfile.matric_number },
-      ip_address: req.ip || null,
+      targetType: 'profile',
+      targetId: adminProfile.id,
+      outcome: 'SUCCESS',
+      summary: `Administrator ${adminProfile.username} (${adminProfile.first_name} ${adminProfile.surname}, ${adminProfile.matric_number}) signed in.`,
+      details: {
+        username: adminProfile.username,
+        matric_number: adminProfile.matric_number,
+        first_name: adminProfile.first_name,
+        surname: adminProfile.surname,
+      },
+    });
+
+    logInfo('auth-admin-login', 'ADMIN_LOGIN_SUCCESS', {
+      requestId,
+      ip,
+      adminId: adminProfile.id,
+      username: adminProfile.username,
     });
 
     res.json({
@@ -379,22 +779,32 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
         matricNumber: adminProfile.matric_number,
       },
     });
-  } catch {
-    res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+  } catch (err) {
+    logError('auth-admin-login', 'UNHANDLED_EXCEPTION', err, {
+      requestId,
+      ip,
+      username: cleanUsername,
+    });
+    res.status(500).json({ error: 'Unable to sign in right now. Please try again.', requestId });
   }
 });
 
 // Step 1 of Student Verification: verify Matriculation Number + Normalized Surname against uploaded registry
 router.post('/student/activate/verify-identity', authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
   const { matricNumber, surname } = req.body || {};
   if (typeof matricNumber !== 'string' || typeof surname !== 'string') {
-    res.status(400).json({ error: GENERIC_STUDENT_VERIFY_ERROR });
+    logWarn('auth-student-verify-identity', 'INVALID_BODY_TYPES', {
+      requestId,
+      ip: getClientIp(req),
+    });
+    res.status(400).json({ error: GENERIC_STUDENT_VERIFY_ERROR, requestId });
     return;
   }
 
-  const result = await verifyStudentIdentityRecord(matricNumber, surname);
+  const result = await verifyStudentIdentityRecord(req, matricNumber, surname);
   if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
+    res.status(result.status).json({ error: result.error, requestId });
     return;
   }
 
@@ -405,24 +815,36 @@ router.post('/student/activate/verify-identity', authRateLimiter, async (req: Re
       department: result.student.department,
       level: result.student.level,
     },
+    requestId,
   });
 });
 
 // Step 2 of Student Verification: verify single-use CCE-XXXX-XXX activation code
 router.post('/student/activate/verify', authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
   const { matricNumber, surname, activationCode } = req.body || {};
   if (
     typeof matricNumber !== 'string' ||
     typeof surname !== 'string' ||
     typeof activationCode !== 'string'
   ) {
-    res.status(400).json({ error: GENERIC_ACTIVATION_ERROR });
+    logWarn('auth-student-verify-code', 'INVALID_BODY_TYPES', {
+      requestId,
+      ip: getClientIp(req),
+    });
+    res.status(400).json({ error: GENERIC_ACTIVATION_ERROR, requestId });
     return;
   }
 
-  const result = await verifyActivationEligibility(matricNumber, surname, activationCode, 'ACTIVATION');
+  const result = await verifyActivationEligibility(
+    req,
+    matricNumber,
+    surname,
+    activationCode,
+    'ACTIVATION',
+  );
   if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
+    res.status(result.status).json({ error: result.error, requestId });
     return;
   }
 
@@ -433,16 +855,24 @@ router.post('/student/activate/verify', authRateLimiter, async (req: Request, re
       department: result.student.department,
       level: result.student.level,
     },
+    requestId,
   });
 });
 
 // Step 3 of Student Activation: create Supabase Auth account, link student record, burn code atomically
 router.post('/student/activate/complete', authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
+  const ip = getClientIp(req);
   const supabaseAdmin = getSupabaseAdmin();
+
   if (!supabaseAdmin) {
-    console.error('[auth/student/complete] Supabase environment variables are missing or invalid.');
+    logError('auth-student-activate-complete', 'SUPABASE_UNCONFIGURED', new Error('Supabase client unavailable'), {
+      requestId,
+      ip,
+    });
     res.status(500).json({
       error: 'Student activation is temporarily unavailable. Please contact your class administrator.',
+      requestId,
     });
     return;
   }
@@ -454,12 +884,18 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
     typeof activationCode !== 'string' ||
     typeof password !== 'string'
   ) {
-    res.status(400).json({ error: 'All required activation fields must be provided.' });
+    logWarn('auth-student-activate-complete', 'MISSING_REQUIRED_FIELDS', { requestId, ip });
+    res.status(400).json({ error: 'All required activation fields must be provided.', requestId });
     return;
   }
 
   if (password.length < 8) {
-    res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    logWarn('auth-student-activate-complete', 'PASSWORD_TOO_SHORT', {
+      requestId,
+      ip,
+      matricNumber: normalizeMatricNumber(matricNumber),
+    });
+    res.status(400).json({ error: 'Password must be at least 8 characters long.', requestId });
     return;
   }
 
@@ -467,20 +903,21 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
   if (typeof recoveryEmail === 'string' && recoveryEmail.trim()) {
     const trimmedEmail = recoveryEmail.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      res.status(400).json({ error: 'Recovery email format is invalid.' });
+      res.status(400).json({ error: 'Recovery email format is invalid.', requestId });
       return;
     }
     cleanRecoveryEmail = trimmedEmail;
   }
 
   const verification = await verifyActivationEligibility(
+    req,
     matricNumber,
     surname,
     activationCode,
     'ACTIVATION',
   );
   if (!verification.ok) {
-    res.status(verification.status).json({ error: verification.error });
+    res.status(verification.status).json({ error: verification.error, requestId });
     return;
   }
 
@@ -497,13 +934,19 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
     .maybeSingle();
 
   if (claimError || !claimedCode) {
-    res.status(400).json({ error: GENERIC_ACTIVATION_ERROR });
+    logError('auth-student-activate-complete', 'CODE_CLAIM_FAILED', claimError || new Error('Code already claimed'), {
+      requestId,
+      studentId: student.id,
+      codeId: codeRecord.id,
+    });
+    res.status(400).json({ error: GENERIC_ACTIVATION_ERROR, requestId });
     return;
   }
 
   const internalEmail = buildInternalStudentEmail(student.matric_number);
 
   try {
+    let createdUserId: string | null = null;
     const { data: createdAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
       email: internalEmail,
       password,
@@ -516,14 +959,79 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
       },
     });
 
-    if (authErr || !createdAuth.user) {
+    if (authErr) {
+      const msg = (authErr.message || '').toLowerCase();
+      if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+        logWarn('auth-student-activate-complete', 'ORPHAN_AUTH_CLEANUP_ATTEMPT', {
+          requestId,
+          studentId: student.id,
+          matricNumber: student.matric_number,
+          internalEmail,
+        });
+        const { data: userList } = await supabaseAdmin.auth.admin.listUsers({
+          page: 1,
+          perPage: 500,
+        });
+        const orphan = userList?.users?.find(
+          (u) => (u.email || '').toLowerCase() === internalEmail.toLowerCase(),
+        );
+        if (orphan) {
+          const { data: existingProfile } = await supabaseAdmin
+            .from('profiles')
+            .select('id')
+            .eq('id', orphan.id)
+            .maybeSingle();
+
+          if (!existingProfile) {
+            await supabaseAdmin.auth.admin.deleteUser(orphan.id).catch(() => {});
+            const retryAuth = await supabaseAdmin.auth.admin.createUser({
+              email: internalEmail,
+              password,
+              email_confirm: true,
+              user_metadata: {
+                role: 'student',
+                matric_number: student.matric_number,
+                first_name: student.first_name,
+                surname: student.surname,
+              },
+            });
+            if (!retryAuth.error && retryAuth.data.user) {
+              createdUserId = retryAuth.data.user.id;
+            } else {
+              logError(
+                'auth-student-activate-complete',
+                'AUTH_RETRY_CREATE_USER_FAILED',
+                retryAuth.error || new Error('No user returned'),
+                { requestId, studentId: student.id, matricNumber: student.matric_number },
+              );
+            }
+          }
+        }
+      }
+
+      if (!createdUserId) {
+        logError('auth-student-activate-complete', 'AUTH_CREATE_USER_FAILED', authErr, {
+          requestId,
+          studentId: student.id,
+          matricNumber: student.matric_number,
+          internalEmail,
+        });
+        await supabaseAdmin.from('activation_codes').update({ used_at: null }).eq('id', codeRecord.id);
+        res.status(400).json({ error: 'Unable to activate student account right now.', requestId });
+        return;
+      }
+    } else if (createdAuth.user) {
+      createdUserId = createdAuth.user.id;
+    }
+
+    if (!createdUserId) {
       await supabaseAdmin.from('activation_codes').update({ used_at: null }).eq('id', codeRecord.id);
-      res.status(400).json({ error: 'Unable to activate student account right now.' });
+      res.status(500).json({ error: 'Unable to create student auth identity.', requestId });
       return;
     }
 
     const { error: profileErr } = await supabaseAdmin.from('profiles').insert({
-      id: createdAuth.user.id,
+      id: createdUserId,
       role: 'student',
       first_name: student.first_name,
       surname: student.surname,
@@ -533,48 +1041,96 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
     });
 
     if (profileErr) {
-      await supabaseAdmin.auth.admin.deleteUser(createdAuth.user.id).catch(() => {});
+      logError('auth-student-activate-complete', 'PROFILE_INSERT_FAILED', profileErr, {
+        requestId,
+        studentId: student.id,
+        authUserId: createdUserId,
+        matricNumber: student.matric_number,
+      });
+      await supabaseAdmin.auth.admin.deleteUser(createdUserId).catch(() => {});
       await supabaseAdmin.from('activation_codes').update({ used_at: null }).eq('id', codeRecord.id);
-      res.status(500).json({ error: 'Unable to finish creating student profile.' });
+      res.status(500).json({ error: 'Unable to finish creating student profile.', requestId });
       return;
     }
 
-    await supabaseAdmin
+    const { error: studentUpdateErr } = await supabaseAdmin
       .from('students')
       .update({
-        user_id: createdAuth.user.id,
+        user_id: createdUserId,
         activation_status: 'ACTIVATED',
         updated_at: new Date().toISOString(),
       })
       .eq('id', student.id);
 
-    await supabaseAdmin.from('audit_logs').insert({
-      actor_id: createdAuth.user.id,
+    if (studentUpdateErr) {
+      logError('auth-student-activate-complete', 'STUDENT_STATUS_UPDATE_FAILED', studentUpdateErr, {
+        requestId,
+        studentId: student.id,
+        authUserId: createdUserId,
+      });
+      await supabaseAdmin.from('profiles').delete().eq('id', createdUserId);
+      await supabaseAdmin.auth.admin.deleteUser(createdUserId).catch(() => {});
+      await supabaseAdmin.from('activation_codes').update({ used_at: null }).eq('id', codeRecord.id);
+      res.status(500).json({ error: 'Unable to link student activation record. Please retry.', requestId });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabaseAdmin, {
+      req,
+      actorId: createdUserId,
       action: 'STUDENT_ACTIVATED',
-      target_type: 'student',
-      target_id: student.id,
-      details: { matric_number: student.matric_number },
-      ip_address: req.ip || null,
+      targetType: 'student',
+      targetId: student.id,
+      outcome: 'SUCCESS',
+      summary: `Student ${student.first_name} ${student.surname} (${student.matric_number}) activated portal access with single-use code.`,
+      details: {
+        matric_number: student.matric_number,
+        first_name: student.first_name,
+        surname: student.surname,
+        codeId: codeRecord.id,
+        hasRecoveryEmail: Boolean(cleanRecoveryEmail),
+      },
+    });
+
+    logInfo('auth-student-activate-complete', 'STUDENT_ACTIVATED', {
+      requestId,
+      ip,
+      studentId: student.id,
+      matricNumber: student.matric_number,
+      authUserId: createdUserId,
     });
 
     res.status(201).json({
       message:
         'Your student account is activated. You can now sign in with your matriculation number and password.',
+      requestId,
     });
-  } catch {
+  } catch (err) {
+    logError('auth-student-activate-complete', 'UNHANDLED_EXCEPTION', err, {
+      requestId,
+      studentId: student.id,
+      matricNumber: student.matric_number,
+    });
     await supabaseAdmin.from('activation_codes').update({ used_at: null }).eq('id', codeRecord.id);
-    res.status(500).json({ error: 'Unexpected error completing activation.' });
+    res.status(500).json({ error: 'Unexpected error completing activation.', requestId });
   }
 });
 
 // Activated Student Login with 12-digit Matriculation Number + Password
 router.post('/student/login', authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
+  const ip = getClientIp(req);
   const supabaseAdmin = getSupabaseAdmin();
   const supabasePublic = getSupabasePublic();
+
   if (!supabaseAdmin || !supabasePublic) {
-    console.error('[auth/student/login] Supabase environment variables are missing or invalid.');
+    logError('auth-student-login', 'SUPABASE_UNCONFIGURED', new Error('Supabase clients unavailable'), {
+      requestId,
+      ip,
+    });
     res.status(500).json({
       error: 'Student sign-in is temporarily unavailable. Please contact your class administrator.',
+      requestId,
     });
     return;
   }
@@ -586,40 +1142,61 @@ router.post('/student/login', authRateLimiter, async (req: Request, res: Respons
     !matricNumber.trim() ||
     !password
   ) {
-    res.status(400).json({ error: 'Matriculation number and password are required.' });
+    logWarn('auth-student-login', 'MISSING_CREDENTIALS', { requestId, ip });
+    res.status(400).json({ error: 'Matriculation number and password are required.', requestId });
     return;
   }
 
-  if (!isValidStudentMatricNumber(matricNumber)) {
-    res.status(401).json({ error: 'Invalid matriculation number or password.' });
+  const cleanMatric = normalizeMatricNumber(matricNumber);
+  if (!isValidStudentMatricNumber(cleanMatric)) {
+    logWarn('auth-student-login', 'INVALID_MATRIC_FORMAT', {
+      requestId,
+      ip,
+      matricNumber: cleanMatric,
+    });
+    res.status(401).json({ error: 'Invalid matriculation number or password.', requestId });
     return;
   }
 
   try {
-    const internalEmail = buildInternalStudentEmail(matricNumber);
+    const internalEmail = buildInternalStudentEmail(cleanMatric);
     const { data, error } = await supabasePublic.auth.signInWithPassword({
       email: internalEmail,
       password,
     });
 
     if (error || !data.user || !data.session) {
-      res.status(401).json({ error: 'Invalid matriculation number or password.' });
+      logWarn('auth-student-login', 'INVALID_PASSWORD_OR_UNACTIVATED', {
+        requestId,
+        ip,
+        matricNumber: cleanMatric,
+        supabaseAuthError: error?.message || 'No session returned',
+      });
+      res.status(401).json({ error: 'Invalid matriculation number or password.', requestId });
       return;
     }
 
-    const { data: profile } = await supabaseAdmin
+    const { data: profile, error: profileErr } = await supabaseAdmin
       .from('profiles')
       .select('id, role, first_name, surname, matric_number, is_active')
       .eq('id', data.user.id)
       .maybeSingle();
 
-    const { data: student } = await supabaseAdmin
+    const { data: student, error: studentErr } = await supabaseAdmin
       .from('students')
       .select(
         'id, first_name, surname, other_names, matric_number, department, level, payment_status, activation_status',
       )
       .eq('user_id', data.user.id)
       .maybeSingle();
+
+    if (profileErr || studentErr) {
+      logError('auth-student-login', 'PROFILE_OR_STUDENT_QUERY_FAILED', profileErr || studentErr, {
+        requestId,
+        userId: data.user.id,
+        matricNumber: cleanMatric,
+      });
+    }
 
     if (
       !profile ||
@@ -628,12 +1205,29 @@ router.post('/student/login', authRateLimiter, async (req: Request, res: Respons
       !student ||
       student.activation_status !== 'ACTIVATED'
     ) {
+      logWarn('auth-student-login', 'ACCOUNT_SUSPENDED_OR_INACTIVE', {
+        requestId,
+        ip,
+        userId: data.user.id,
+        matricNumber: cleanMatric,
+        profileRole: profile?.role ?? null,
+        profileActive: profile?.is_active ?? null,
+        studentActivationStatus: student?.activation_status ?? null,
+      });
       await supabaseAdmin.auth.admin.signOut(data.session.access_token).catch(() => {});
       res.status(401).json({
         error: 'This student account is suspended or not active. Contact your class administrator.',
+        requestId,
       });
       return;
     }
+
+    logInfo('auth-student-login', 'STUDENT_LOGIN_SUCCESS', {
+      requestId,
+      ip,
+      userId: profile.id,
+      matricNumber: cleanMatric,
+    });
 
     res.json({
       accessToken: data.session.access_token,
@@ -647,18 +1241,30 @@ router.post('/student/login', authRateLimiter, async (req: Request, res: Respons
       },
       student,
     });
-  } catch {
-    res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+  } catch (err) {
+    logError('auth-student-login', 'UNHANDLED_EXCEPTION', err, {
+      requestId,
+      ip,
+      matricNumber: cleanMatric,
+    });
+    res.status(500).json({ error: 'Unable to sign in right now. Please try again.', requestId });
   }
 });
 
 // Admin-assisted single-use password recovery
 router.post('/student/recover', authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
+  const ip = getClientIp(req);
   const supabaseAdmin = getSupabaseAdmin();
+
   if (!supabaseAdmin) {
-    console.error('[auth/student/recover] Supabase environment variables are missing or invalid.');
+    logError('auth-student-recover', 'SUPABASE_UNCONFIGURED', new Error('Supabase client unavailable'), {
+      requestId,
+      ip,
+    });
     res.status(500).json({
       error: 'Password recovery is temporarily unavailable. Please contact your class administrator.',
+      requestId,
     });
     return;
   }
@@ -670,23 +1276,26 @@ router.post('/student/recover', authRateLimiter, async (req: Request, res: Respo
     typeof recoveryCode !== 'string' ||
     typeof newPassword !== 'string'
   ) {
-    res.status(400).json({ error: 'All recovery fields are required.' });
+    logWarn('auth-student-recover', 'MISSING_FIELDS', { requestId, ip });
+    res.status(400).json({ error: 'All recovery fields are required.', requestId });
     return;
   }
 
   if (newPassword.length < 8) {
-    res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+    logWarn('auth-student-recover', 'PASSWORD_TOO_SHORT', { requestId, ip });
+    res.status(400).json({ error: 'New password must be at least 8 characters long.', requestId });
     return;
   }
 
   const verification = await verifyActivationEligibility(
+    req,
     matricNumber,
     surname,
     recoveryCode,
     'RECOVERY',
   );
   if (!verification.ok) {
-    res.status(verification.status).json({ error: verification.error });
+    res.status(verification.status).json({ error: verification.error, requestId });
     return;
   }
 
@@ -701,7 +1310,12 @@ router.post('/student/recover', authRateLimiter, async (req: Request, res: Respo
     .maybeSingle();
 
   if (claimErr || !claimedCode || !student.user_id) {
-    res.status(400).json({ error: GENERIC_ACTIVATION_ERROR });
+    logError('auth-student-recover', 'RECOVERY_CODE_CLAIM_FAILED', claimErr || new Error('Code claim failed'), {
+      requestId,
+      studentId: student.id,
+      codeId: codeRecord.id,
+    });
+    res.status(400).json({ error: GENERIC_ACTIVATION_ERROR, requestId });
     return;
   }
 
@@ -710,51 +1324,81 @@ router.post('/student/recover', authRateLimiter, async (req: Request, res: Respo
   });
 
   if (updateErr) {
+    logError('auth-student-recover', 'PASSWORD_UPDATE_FAILED', updateErr, {
+      requestId,
+      studentId: student.id,
+      userId: student.user_id,
+    });
     await supabaseAdmin.from('activation_codes').update({ used_at: null }).eq('id', codeRecord.id);
-    res.status(500).json({ error: 'Unable to reset password right now.' });
+    res.status(500).json({ error: 'Unable to reset password right now.', requestId });
     return;
   }
 
-  await supabaseAdmin.from('audit_logs').insert({
-    actor_id: student.user_id,
+  await writeDetailedAuditLog(supabaseAdmin, {
+    req,
+    actorId: student.user_id,
     action: 'STUDENT_PASSWORD_RECOVERED',
-    target_type: 'student',
-    target_id: student.id,
-    details: { matric_number: student.matric_number },
-    ip_address: req.ip || null,
+    targetType: 'student',
+    targetId: student.id,
+    outcome: 'SUCCESS',
+    summary: `Student ${student.first_name} ${student.surname} (${student.matric_number}) completed password recovery.`,
+    details: {
+      matric_number: student.matric_number,
+      codeId: codeRecord.id,
+    },
+  });
+
+  logInfo('auth-student-recover', 'PASSWORD_RECOVERED', {
+    requestId,
+    ip,
+    studentId: student.id,
+    matricNumber: student.matric_number,
   });
 
   res.json({
     message: 'Password updated successfully. You can now sign in with your new password.',
+    requestId,
   });
 });
 
 router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(401).json({ error: 'Not authenticated.' });
+    res.status(401).json({ error: 'Not authenticated.', requestId });
     return;
   }
 
   let studentRecord = null;
   if (req.authUser.role === 'student') {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('students')
       .select(
         'id, first_name, surname, other_names, matric_number, department, level, payment_status, activation_status',
       )
       .eq('user_id', req.authUser.id)
       .maybeSingle();
+    if (error) {
+      logError('auth-me', 'STUDENT_LOOKUP_FAILED', error, {
+        requestId,
+        userId: req.authUser.id,
+      });
+    }
     studentRecord = data || null;
   }
 
   res.json({
     user: req.authUser,
     student: studentRecord,
+    requestId,
   });
 });
 
-router.post('/logout', (_req: Request, res: Response) => {
+router.post('/logout', (req: Request, res: Response) => {
+  logInfo('auth-logout', 'USER_SIGNED_OUT', {
+    requestId: getRequestId(req),
+    ip: getClientIp(req),
+  });
   res.json({ ok: true });
 });
 

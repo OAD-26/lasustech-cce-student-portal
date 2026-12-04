@@ -1,11 +1,21 @@
 import { Router, type Request, type Response } from 'express';
+import { getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
+import { getRequestId, logError, logWarn } from '../utils/logger.ts';
 
 const router = Router();
 
-router.get('/overview', async (_req: Request, res: Response) => {
+router.get('/overview', async (req: Request, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
+
   if (!supabase) {
+    const envStatus = getEnvStatus();
+    logWarn('public-overview', 'SUPABASE_UNCONFIGURED', {
+      requestId,
+      missingVars: envStatus.missingVars,
+      runtimeSource: envStatus.runtimeSource,
+    });
     res.json({
       connected: false,
       schemaReady: false,
@@ -23,6 +33,10 @@ router.get('/overview', async (_req: Request, res: Response) => {
       .maybeSingle();
 
     if (settingsError) {
+      logError('public-overview', 'SETTINGS_QUERY_FAILED', settingsError, {
+        requestId,
+        table: 'portal_settings',
+      });
       res.json({
         connected: true,
         schemaReady: false,
@@ -42,6 +56,10 @@ router.get('/overview', async (_req: Request, res: Response) => {
       .limit(6);
 
     if (annError) {
+      logError('public-overview', 'ANNOUNCEMENTS_QUERY_FAILED', annError, {
+        requestId,
+        table: 'announcements',
+      });
       res.json({
         connected: true,
         schemaReady: false,
@@ -57,12 +75,14 @@ router.get('/overview', async (_req: Request, res: Response) => {
       settings: settings || null,
       announcements: announcements || [],
     });
-  } catch {
+  } catch (err) {
+    logError('public-overview', 'UNEXPECTED_EXCEPTION', err, { requestId });
     res.status(500).json({
       connected: false,
       schemaReady: false,
       settings: null,
       announcements: [],
+      requestId,
     });
   }
 });

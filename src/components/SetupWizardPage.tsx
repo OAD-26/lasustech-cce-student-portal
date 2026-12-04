@@ -12,7 +12,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type { PortalRoute, SetupStatus } from '../types/portal.ts';
-import { readApiResponse } from '../utils/api.ts';
+import { logClientError, readApiResponse } from '../utils/api.ts';
 
 interface SetupWizardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -69,8 +69,12 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
       if (parsed003.ok && parsed003.data?.sql) {
         setUpgradeSqlContent(parsed003.data.sql);
       }
-    } catch {
-      setStatusError('Network error reaching protected administrator setup service.');
+    } catch (err) {
+      logClientError('admin-setup', 'LOAD_SETUP_STATUS_FAILED', err, {
+        endpoint: '/api/setup/status',
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setStatusError(`Network error reaching protected administrator setup service (${detail}).`);
     } finally {
       setChecking(false);
     }
@@ -102,7 +106,8 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
         'success',
         'Paste this into your Supabase SQL Editor and click Run.',
       );
-    } catch {
+    } catch (err) {
+      logClientError('admin-setup', 'COPY_SQL_CLIPBOARD_FAILED', err, { label });
       showToast('Copy failed', 'error', 'Select the SQL text below and copy it manually.');
     }
   };
@@ -140,6 +145,10 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
       );
       await loadProtectedSetup();
     } catch (err) {
+      logClientError('admin-setup', 'BOOTSTRAP_ADMIN_NETWORK_ERROR', err, {
+        endpoint: '/api/setup/bootstrap-admin',
+        matricNumber,
+      });
       const detail = err instanceof Error ? err.message : 'Connection failed';
       setAdminError(
         `Could not reach the backend server (${detail}). Click "Test Connection" above and retry.`,
@@ -236,11 +245,12 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
               </span>
             </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {[
                 { name: 'SUPABASE_URL', ok: setupStatus?.env.supabaseUrlPresent },
                 { name: 'SUPABASE_PUBLISHABLE_KEY', ok: setupStatus?.env.supabaseAnonKeyPresent },
                 { name: 'SUPABASE_SECRET_KEY', ok: setupStatus?.env.supabaseServiceRolePresent },
+                { name: 'CODE_PEPPER', ok: setupStatus?.env.codePepperPresent },
               ].map((item) => (
                 <div
                   key={item.name}
@@ -259,8 +269,10 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
             </div>
 
             <p className="mt-3 text-xs text-slate-500">
-              Also configure in Vercel Environment Variables: <code>CODE_PEPPER</code>,{' '}
-              <code>PORTAL_AUTH_DOMAIN</code>, and <code>ADMIN_BOOTSTRAP_KEY</code>.
+              <code>CODE_PEPPER</code> must be a persistent random secret set identically in Vercel
+              Environment Variables so student activation codes verify reliably across serverless
+              instances. Also configure <code>PORTAL_AUTH_DOMAIN</code> and{' '}
+              <code>ADMIN_BOOTSTRAP_KEY</code>.
             </p>
           </section>
 

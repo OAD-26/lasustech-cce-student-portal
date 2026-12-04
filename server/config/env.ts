@@ -26,7 +26,10 @@ function sanitizeAuthDomain(raw: string): string {
     .split('/')[0]
     .split(':')[0]
     .toLowerCase();
-  return cleaned || 'portal.lasustech-cce.local';
+  if (!cleaned || !cleaned.includes('.')) {
+    return 'portal.lasustech-cce.local';
+  }
+  return cleaned;
 }
 
 export function getEnvConfig() {

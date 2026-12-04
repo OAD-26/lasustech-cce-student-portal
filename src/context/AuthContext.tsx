@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
 import type { AuthUser, StudentRecord } from '../types/portal.ts';
-import { readApiResponse } from '../utils/api.ts';
+import { logClientError, readApiResponse } from '../utils/api.ts';
 
 export interface AdminLoginInput {
   username: string;
@@ -48,6 +48,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStudent(null);
       return { ok: true };
     } catch (err) {
+      logClientError('auth', 'ADMIN_LOGIN_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/admin/login',
+        matricNumber: input.matricNumber,
+      });
       return {
         ok: false,
         error:
@@ -80,6 +84,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStudent(parsed.data.student || null);
       return { ok: true };
     } catch (err) {
+      logClientError('auth', 'STUDENT_LOGIN_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/student/login',
+        matricNumber,
+      });
       return {
         ok: false,
         error:
@@ -92,7 +100,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
+      const response = await fetch('/api/auth/logout', { method: 'POST' });
+      if (!response.ok) {
+        await readApiResponse(response);
+      }
+    } catch (err) {
+      logClientError('auth', 'LOGOUT_NETWORK_ERROR', err, {
+        endpoint: '/api/auth/logout',
+      });
     } finally {
       setAccessToken(null);
       setUser(null);

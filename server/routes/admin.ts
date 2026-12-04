@@ -1,4 +1,5 @@
 import { Router, type Response } from 'express';
+import { getEnvConfig } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
 import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth.ts';
 import {
@@ -10,6 +11,13 @@ import {
   isValidStudentMatricNumber,
   normalizeMatricNumber,
 } from '../utils/activationCode.ts';
+import {
+  getRequestId,
+  logError,
+  logInfo,
+  logWarn,
+  writeDetailedAuditLog,
+} from '../utils/logger.ts';
 
 const router = Router();
 
@@ -19,6 +27,7 @@ async function insertUniqueActivationCode(
   studentId: string,
   codeType: 'ACTIVATION' | 'RECOVERY',
   adminUserId: string,
+  requestId: string,
 ) {
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -46,22 +55,37 @@ async function insertUniqueActivationCode(
       return { plaintextCode, codeRecord: data };
     }
 
-    // Retry only if hash collided (Postgres unique violation 23505 on code_hash)
     const msg = (error?.message || '').toLowerCase();
     if (error?.code === '23505' && msg.includes('hash')) {
+      logWarn('admin-activation-code', 'HASH_COLLISION_RETRY', {
+        requestId,
+        studentId,
+        codeType,
+        attempt: attempt + 1,
+      });
       continue;
     }
 
+    logError('admin-activation-code', 'INSERT_FAILED', error, {
+      requestId,
+      studentId,
+      codeType,
+      attempt: attempt + 1,
+    });
     throw new Error(error?.message || 'Unable to generate activation code.');
   }
 
   throw new Error('Could not generate a unique activation code. Please try again.');
 }
 
-router.get('/overview', async (_req: AuthenticatedRequest, res: Response) => {
+router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    logError('admin-overview', 'SUPABASE_UNCONFIGURED', new Error('Database is not connected'), {
+      requestId,
+    });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -85,10 +109,29 @@ router.get('/overview', async (_req: AuthenticatedRequest, res: Response) => {
       supabase.from('portal_settings').select('*').eq('id', 1).maybeSingle(),
       supabase
         .from('audit_logs')
-        .select('id, action, target_type, target_id, details, created_at')
+        .select('id, actor_id, action, target_type, target_id, details, ip_address, created_at')
         .order('created_at', { ascending: false })
-        .limit(15),
+        .limit(50),
     ]);
+
+    const queryErrors = [
+      totalStudentsRes.error,
+      activatedStudentsRes.error,
+      paidStudentsRes.error,
+      unpaidStudentsRes.error,
+      materialsRes.error,
+      announcementsRes.error,
+      settingsRes.error,
+      auditLogsRes.error,
+    ].filter(Boolean);
+
+    if (queryErrors.length > 0) {
+      logWarn('admin-overview', 'PARTIAL_QUERY_ERRORS', {
+        requestId,
+        adminId: req.authUser?.id || null,
+        errors: queryErrors,
+      });
+    }
 
     res.json({
       stats: {
@@ -101,16 +144,22 @@ router.get('/overview', async (_req: AuthenticatedRequest, res: Response) => {
       },
       settings: settingsRes.data || null,
       auditLogs: auditLogsRes.data || [],
+      codePepperConfigured: getEnvConfig().codePepperConfigured,
     });
-  } catch {
-    res.status(500).json({ error: 'Unable to load administrator statistics.' });
+  } catch (err) {
+    logError('admin-overview', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser?.id || null,
+    });
+    res.status(500).json({ error: 'Unable to load administrator statistics.', requestId });
   }
 });
 
 router.patch('/settings', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -118,27 +167,42 @@ router.patch('/settings', async (req: AuthenticatedRequest, res: Response) => {
   const parsedAmount = Number(classDuesAmountNgn);
 
   if (!Number.isInteger(parsedAmount) || parsedAmount < 0 || parsedAmount > 1000000) {
-    res.status(400).json({ error: 'Class dues amount must be a valid whole Naira number.' });
+    logWarn('admin-settings', 'INVALID_DUES_AMOUNT', {
+      requestId,
+      adminId: req.authUser.id,
+      classDuesAmountNgn,
+    });
+    res.status(400).json({ error: 'Class dues amount must be a valid whole Naira number.', requestId });
     return;
   }
 
   if (typeof supportEmail !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail.trim())) {
-    res.status(400).json({ error: 'Please provide a valid support email address.' });
+    logWarn('admin-settings', 'INVALID_SUPPORT_EMAIL', {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(400).json({ error: 'Please provide a valid support email address.', requestId });
     return;
   }
 
   if (typeof supportOffice !== 'string' || !supportOffice.trim()) {
-    res.status(400).json({ error: 'Support office location cannot be empty.' });
+    logWarn('admin-settings', 'EMPTY_SUPPORT_OFFICE', {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(400).json({ error: 'Support office location cannot be empty.', requestId });
     return;
   }
 
   try {
+    const cleanEmail = supportEmail.trim();
+    const cleanOffice = supportOffice.trim();
     const { data, error } = await supabase
       .from('portal_settings')
       .update({
         class_dues_amount_ngn: parsedAmount,
-        support_email: supportEmail.trim(),
-        support_office: supportOffice.trim(),
+        support_email: cleanEmail,
+        support_office: cleanOffice,
         updated_by: req.authUser.id,
         updated_at: new Date().toISOString(),
       })
@@ -147,30 +211,52 @@ router.patch('/settings', async (req: AuthenticatedRequest, res: Response) => {
       .single();
 
     if (error) {
-      res.status(500).json({ error: 'Failed to update portal settings.' });
+      logError('admin-settings', 'UPDATE_FAILED', error, {
+        requestId,
+        adminId: req.authUser.id,
+      });
+      res.status(500).json({ error: `Failed to update portal settings: ${error.message}`, requestId });
       return;
     }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'SETTINGS_UPDATED',
-      target_type: 'portal_settings',
-      target_id: '1',
-      details: { class_dues_amount_ngn: parsedAmount },
-      ip_address: req.ip || null,
+      targetType: 'portal_settings',
+      targetId: '1',
+      outcome: 'SUCCESS',
+      summary: `Updated portal settings: class dues ₦${parsedAmount}, support email ${cleanEmail}.`,
+      details: {
+        adminName: `${req.authUser.firstName} ${req.authUser.surname}`,
+        class_dues_amount_ngn: parsedAmount,
+        support_email: cleanEmail,
+        support_office: cleanOffice,
+      },
+    });
+
+    logInfo('admin-settings', 'SETTINGS_UPDATED', {
+      requestId,
+      adminId: req.authUser.id,
+      classDuesAmountNgn: parsedAmount,
     });
 
     res.json({ settings: data });
-  } catch {
-    res.status(500).json({ error: 'Unable to save portal settings.' });
+  } catch (err) {
+    logError('admin-settings', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(500).json({ error: 'Unable to save portal settings.', requestId });
   }
 });
 
-// List students with optional search & payment filter, plus safe code status metadata (never hashes or plaintext)
+// List students with optional search & payment filter, plus safe code status metadata
 router.get('/students', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -189,14 +275,26 @@ router.get('/students', async (req: AuthenticatedRequest, res: Response) => {
 
     const { data: students, error } = await query;
     if (error) {
-      res.status(500).json({ error: 'Unable to fetch student registry.' });
+      logError('admin-students', 'LIST_STUDENTS_FAILED', error, {
+        requestId,
+        adminId: req.authUser?.id || null,
+        paymentStatus,
+      });
+      res.status(500).json({ error: 'Unable to fetch student registry.', requestId });
       return;
     }
 
-    const { data: codes } = await supabase
+    const { data: codes, error: codesErr } = await supabase
       .from('activation_codes')
       .select('id, student_id, code_type, expires_at, used_at, revoked_at, created_at')
       .order('created_at', { ascending: false });
+
+    if (codesErr) {
+      logError('admin-students', 'LIST_CODES_FAILED', codesErr, {
+        requestId,
+        adminId: req.authUser?.id || null,
+      });
+    }
 
     const activeActivationByStudent = new Map<string, {
       id: string;
@@ -239,16 +337,21 @@ router.get('/students', async (req: AuthenticatedRequest, res: Response) => {
       }));
 
     res.json({ students: filtered });
-  } catch {
-    res.status(500).json({ error: 'Unexpected error loading students.' });
+  } catch (err) {
+    logError('admin-students', 'LIST_STUDENTS_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser?.id || null,
+    });
+    res.status(500).json({ error: 'Unexpected error loading students.', requestId });
   }
 });
 
 // Add single student
 router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -261,21 +364,37 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
     !surname.trim() ||
     !matricNumber.trim()
   ) {
-    res.status(400).json({ error: 'First name, surname, and matriculation number are required.' });
+    logWarn('admin-students-add', 'MISSING_REQUIRED_FIELDS', {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(400).json({ error: 'First name, surname, and matriculation number are required.', requestId });
     return;
   }
 
   const normalizedMatric = normalizeMatricNumber(matricNumber);
   if (normalizedMatric === ADMIN_MATRIC_NUMBER) {
+    logWarn('admin-students-add', 'RESERVED_ADMIN_MATRIC_ATTEMPT', {
+      requestId,
+      adminId: req.authUser.id,
+      matricNumber: normalizedMatric,
+    });
     res.status(400).json({
       error: `Matriculation number ${ADMIN_MATRIC_NUMBER} is reserved for Administration.`,
+      requestId,
     });
     return;
   }
 
   if (!isValidStudentMatricNumber(normalizedMatric)) {
+    logWarn('admin-students-add', 'INVALID_MATRIC_FORMAT', {
+      requestId,
+      adminId: req.authUser.id,
+      matricNumber: normalizedMatric,
+    });
     res.status(400).json({
       error: 'Matriculation number must be 12 digits beginning with 260403010 (e.g. 260403010002).',
+      requestId,
     });
     return;
   }
@@ -288,7 +407,7 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
   const cleanPayment = paymentStatus === 'PAID' ? 'PAID' : 'UNPAID';
 
   if (![100, 200, 300, 400, 500].includes(parsedLevel)) {
-    res.status(400).json({ error: 'Level must be 100, 200, 300, 400, or 500.' });
+    res.status(400).json({ error: 'Level must be 100, 200, 300, 400, or 500.', requestId });
     return;
   }
 
@@ -310,48 +429,94 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
 
     if (error) {
       if (error.code === '23505') {
-        res.status(409).json({ error: `A student with matric number ${normalizedMatric} already exists.` });
+        logWarn('admin-students-add', 'DUPLICATE_MATRIC_CONFLICT', {
+          requestId,
+          adminId: req.authUser.id,
+          matricNumber: normalizedMatric,
+        });
+        res.status(409).json({
+          error: `A student with matric number ${normalizedMatric} already exists.`,
+          requestId,
+        });
         return;
       }
-      res.status(400).json({ error: error.message || 'Could not create student record.' });
+      logError('admin-students-add', 'INSERT_FAILED', error, {
+        requestId,
+        adminId: req.authUser.id,
+        matricNumber: normalizedMatric,
+      });
+      res.status(400).json({ error: error.message || 'Could not create student record.', requestId });
       return;
     }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'STUDENT_ADDED',
-      target_type: 'student',
-      target_id: data.id,
-      details: { matric_number: normalizedMatric, payment_status: cleanPayment },
-      ip_address: req.ip || null,
+      targetType: 'student',
+      targetId: data.id,
+      outcome: 'SUCCESS',
+      summary: `Added student ${data.first_name} ${data.surname} (${normalizedMatric}) with dues status ${cleanPayment}.`,
+      details: {
+        matric_number: normalizedMatric,
+        full_name: `${data.first_name}${cleanOtherNames ? ` ${cleanOtherNames}` : ''} ${data.surname}`,
+        department: cleanDept,
+        level: parsedLevel,
+        payment_status: cleanPayment,
+      },
     });
 
-    res.status(201).json({ student: data });
-  } catch {
-    res.status(500).json({ error: 'Unable to save student record.' });
+    logInfo('admin-students-add', 'STUDENT_ADDED', {
+      requestId,
+      adminId: req.authUser.id,
+      studentId: data.id,
+      matricNumber: normalizedMatric,
+    });
+
+    res.status(201).json({ student: data, requestId });
+  } catch (err) {
+    logError('admin-students-add', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+      matricNumber: normalizedMatric,
+    });
+    res.status(500).json({ error: 'Unable to save student record.', requestId });
   }
 });
 
 // CSV bulk import
 router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
   const { rows, confirmVerifiedPayments } = req.body || {};
   if (!Array.isArray(rows) || rows.length === 0) {
-    res.status(400).json({ error: 'Provide at least one student row to import.' });
+    res.status(400).json({ error: 'Provide at least one student row to import.', requestId });
     return;
   }
 
   if (rows.length > 500) {
-    res.status(400).json({ error: 'Maximum 500 student rows per import batch.' });
+    res.status(400).json({ error: 'Maximum 500 student rows per import batch.', requestId });
     return;
   }
 
-  const { data: existingRows } = await supabase.from('students').select('matric_number');
+  const { data: existingRows, error: existingErr } = await supabase
+    .from('students')
+    .select('matric_number');
+
+  if (existingErr) {
+    logError('admin-students-csv', 'EXISTING_MATRICS_QUERY_FAILED', existingErr, {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(500).json({ error: 'Unable to verify existing student records before import.', requestId });
+    return;
+  }
+
   const existingMatrics = new Set((existingRows || []).map((r) => normalizeMatricNumber(r.matric_number)));
 
   const toInsert: {
@@ -413,10 +578,17 @@ router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Respo
   }
 
   if (toInsert.length === 0) {
+    logWarn('admin-students-csv', 'NO_VALID_ROWS', {
+      requestId,
+      adminId: req.authUser.id,
+      totalRows: rows.length,
+      skippedCount: skipped.length,
+    });
     res.status(400).json({
       error: 'No valid new student records found to import.',
       importedCount: 0,
       skipped,
+      requestId,
     });
     return;
   }
@@ -424,33 +596,59 @@ router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Respo
   try {
     const { data, error } = await supabase.from('students').insert(toInsert).select('id');
     if (error) {
-      res.status(400).json({ error: error.message || 'Bulk import failed.' });
+      logError('admin-students-csv', 'BULK_INSERT_FAILED', error, {
+        requestId,
+        adminId: req.authUser.id,
+        attemptedCount: toInsert.length,
+      });
+      res.status(400).json({ error: error.message || 'Bulk import failed.', requestId });
       return;
     }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    const importedCount = data?.length || 0;
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'STUDENTS_CSV_IMPORTED',
-      target_type: 'student_batch',
-      target_id: null,
-      details: { importedCount: data?.length || 0, skippedCount: skipped.length },
-      ip_address: req.ip || null,
+      targetType: 'student_batch',
+      targetId: null,
+      outcome: 'SUCCESS',
+      summary: `Imported ${importedCount} student(s) via CSV (${skipped.length} skipped, confirmVerifiedPayments=${Boolean(confirmVerifiedPayments)}).`,
+      details: {
+        importedCount,
+        skippedCount: skipped.length,
+        confirmVerifiedPayments: Boolean(confirmVerifiedPayments),
+        skippedSample: skipped.slice(0, 10),
+      },
+    });
+
+    logInfo('admin-students-csv', 'CSV_IMPORTED', {
+      requestId,
+      adminId: req.authUser.id,
+      importedCount,
+      skippedCount: skipped.length,
     });
 
     res.status(201).json({
-      importedCount: data?.length || 0,
+      importedCount,
       skipped,
+      requestId,
     });
-  } catch {
-    res.status(500).json({ error: 'Unexpected error importing CSV records.' });
+  } catch (err) {
+    logError('admin-students-csv', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(500).json({ error: 'Unexpected error importing CSV records.', requestId });
   }
 });
 
 // Edit student or suspend/reactivate
 router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -464,8 +662,18 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
       .eq('id', studentId)
       .maybeSingle();
 
-    if (findErr || !existing) {
-      res.status(404).json({ error: 'Student record not found.' });
+    if (findErr) {
+      logError('admin-students-patch', 'FIND_STUDENT_FAILED', findErr, {
+        requestId,
+        adminId: req.authUser.id,
+        studentId,
+      });
+      res.status(500).json({ error: 'Failed to look up student record.', requestId });
+      return;
+    }
+
+    if (!existing) {
+      res.status(404).json({ error: 'Student record not found.', requestId });
       return;
     }
 
@@ -482,15 +690,22 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
 
     if (activationStatus === 'SUSPENDED' || activationStatus === 'ACTIVATED') {
       if (activationStatus === 'ACTIVATED' && !existing.user_id) {
-        res.status(400).json({ error: 'Cannot mark an unactivated student as activated.' });
+        res.status(400).json({ error: 'Cannot mark an unactivated student as activated.', requestId });
         return;
       }
       updates.activation_status = activationStatus;
       if (existing.user_id) {
-        await supabase
+        const { error: profErr } = await supabase
           .from('profiles')
           .update({ is_active: activationStatus === 'ACTIVATED', updated_at: new Date().toISOString() })
           .eq('id', existing.user_id);
+        if (profErr) {
+          logError('admin-students-patch', 'PROFILE_SYNC_FAILED', profErr, {
+            requestId,
+            studentId,
+            userId: existing.user_id,
+          });
+        }
       }
     }
 
@@ -502,30 +717,53 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
       .single();
 
     if (error) {
-      res.status(400).json({ error: 'Failed to update student record.' });
+      logError('admin-students-patch', 'UPDATE_FAILED', error, {
+        requestId,
+        adminId: req.authUser.id,
+        studentId,
+      });
+      res.status(400).json({ error: 'Failed to update student record.', requestId });
       return;
     }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
-      action: activationStatus === 'SUSPENDED' ? 'STUDENT_SUSPENDED' : 'STUDENT_UPDATED',
-      target_type: 'student',
-      target_id: studentId,
-      details: updates,
-      ip_address: req.ip || null,
+    const action = activationStatus === 'SUSPENDED'
+      ? 'STUDENT_SUSPENDED'
+      : activationStatus === 'ACTIVATED'
+        ? 'STUDENT_REACTIVATED'
+        : 'STUDENT_UPDATED';
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action,
+      targetType: 'student',
+      targetId: studentId,
+      outcome: 'SUCCESS',
+      summary: `${action.replace(/_/g, ' ')} for ${existing.first_name} ${existing.surname} (${existing.matric_number}).`,
+      details: {
+        matric_number: existing.matric_number,
+        previousStatus: existing.activation_status,
+        updates,
+      },
     });
 
-    res.json({ student: data });
-  } catch {
-    res.status(500).json({ error: 'Unable to update student record.' });
+    res.json({ student: data, requestId });
+  } catch (err) {
+    logError('admin-students-patch', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+      studentId,
+    });
+    res.status(500).json({ error: 'Unable to update student record.', requestId });
   }
 });
 
 // Record and approve/reject manual class dues payment
 router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -535,39 +773,46 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
   const paymentDecision = status === 'REJECTED' ? 'REJECTED' : 'APPROVED';
 
   if (!Number.isInteger(parsedAmount) || parsedAmount < 0) {
-    res.status(400).json({ error: 'Payment amount must be a valid whole Naira number.' });
+    res.status(400).json({ error: 'Payment amount must be a valid whole Naira number.', requestId });
     return;
   }
 
   if (typeof paymentDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(paymentDate)) {
-    res.status(400).json({ error: 'Payment date must be in YYYY-MM-DD format.' });
+    res.status(400).json({ error: 'Payment date must be in YYYY-MM-DD format.', requestId });
     return;
   }
 
   if (typeof receiptReference !== 'string' || !receiptReference.trim()) {
-    res.status(400).json({ error: 'Receipt reference is required.' });
+    res.status(400).json({ error: 'Receipt reference is required.', requestId });
     return;
   }
 
   try {
     const { data: student, error: findError } = await supabase
       .from('students')
-      .select('id, matric_number')
+      .select('id, first_name, surname, matric_number')
       .eq('id', studentId)
       .maybeSingle();
 
-    if (findError || !student) {
-      res.status(404).json({ error: 'Student record not found.' });
+    if (findError) {
+      logError('admin-payments', 'FIND_STUDENT_FAILED', findError, { requestId, studentId });
+      res.status(500).json({ error: 'Failed to load student record.', requestId });
       return;
     }
 
+    if (!student) {
+      res.status(404).json({ error: 'Student record not found.', requestId });
+      return;
+    }
+
+    const cleanReceipt = receiptReference.trim();
     const { data: paymentRecord, error: payErr } = await supabase
       .from('payments')
       .insert({
         student_id: studentId,
         amount_ngn: parsedAmount,
         payment_date: paymentDate,
-        receipt_reference: receiptReference.trim(),
+        receipt_reference: cleanReceipt,
         status: paymentDecision,
         notes: typeof notes === 'string' ? notes.trim() : null,
         recorded_by: req.authUser.id,
@@ -576,12 +821,17 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
       .single();
 
     if (payErr) {
-      res.status(400).json({ error: payErr.message || 'Unable to record payment.' });
+      logError('admin-payments', 'INSERT_PAYMENT_FAILED', payErr, {
+        requestId,
+        adminId: req.authUser.id,
+        studentId,
+      });
+      res.status(400).json({ error: payErr.message || 'Unable to record payment.', requestId });
       return;
     }
 
     const nextStudentPaymentStatus = paymentDecision === 'APPROVED' ? 'PAID' : 'REJECTED';
-    await supabase
+    const { error: stuPayErr } = await supabase
       .from('students')
       .update({
         payment_status: nextStudentPaymentStatus,
@@ -589,30 +839,51 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
       })
       .eq('id', studentId);
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    if (stuPayErr) {
+      logError('admin-payments', 'STUDENT_PAYMENT_STATUS_UPDATE_FAILED', stuPayErr, {
+        requestId,
+        studentId,
+      });
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: paymentDecision === 'APPROVED' ? 'PAYMENT_APPROVED' : 'PAYMENT_REJECTED',
-      target_type: 'payment',
-      target_id: paymentRecord.id,
+      targetType: 'payment',
+      targetId: paymentRecord.id,
+      outcome: 'SUCCESS',
+      summary: `${paymentDecision === 'APPROVED' ? 'Approved' : 'Rejected'} ₦${parsedAmount} class dues for ${student.first_name} ${student.surname} (${student.matric_number}), receipt ${cleanReceipt}.`,
       details: {
         student_id: studentId,
         matric_number: student.matric_number,
         amount_ngn: parsedAmount,
-        receipt_reference: receiptReference.trim(),
+        payment_date: paymentDate,
+        receipt_reference: cleanReceipt,
+        decision: paymentDecision,
       },
-      ip_address: req.ip || null,
     });
 
-    res.status(201).json({ payment: paymentRecord, paymentStatus: nextStudentPaymentStatus });
-  } catch {
-    res.status(500).json({ error: 'Unexpected error recording payment.' });
+    res.status(201).json({
+      payment: paymentRecord,
+      paymentStatus: nextStudentPaymentStatus,
+      requestId,
+    });
+  } catch (err) {
+    logError('admin-payments', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+      studentId,
+    });
+    res.status(500).json({ error: 'Unexpected error recording payment.', requestId });
   }
 });
 
-router.get('/payments', async (_req: AuthenticatedRequest, res: Response) => {
+router.get('/payments', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -633,25 +904,39 @@ router.get('/payments', async (_req: AuthenticatedRequest, res: Response) => {
       .limit(100);
 
     if (error) {
-      res.status(500).json({ error: 'Unable to load payment history.' });
+      logError('admin-payments', 'LIST_PAYMENTS_FAILED', error, { requestId });
+      res.status(500).json({ error: 'Unable to load payment history.', requestId });
       return;
     }
 
     res.json({ payments: data || [] });
-  } catch {
-    res.status(500).json({ error: 'Unexpected error loading payments.' });
+  } catch (err) {
+    logError('admin-payments', 'LIST_PAYMENTS_EXCEPTION', err, { requestId });
+    res.status(500).json({ error: 'Unexpected error loading payments.', requestId });
   }
 });
 
-/**
- * Generates an easy-to-read single-use CCE-XXXX-XXX activation code for ONE paid,
- * unactivated 100-level Civil & Construction Engineering student.
- * Returns the plaintext code ONCE so the admin can share it privately.
- */
 router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const envCfg = getEnvConfig();
+  if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+    logError(
+      'admin-activation-code',
+      'CODE_PEPPER_MISSING_ON_VERCEL',
+      new Error('CODE_PEPPER is not set in Vercel environment variables'),
+      { requestId, adminId: req.authUser.id, studentId: req.params.id },
+    );
+    res.status(503).json({
+      error:
+        'CODE_PEPPER is not configured in Vercel Environment Variables. Add a fixed secret as CODE_PEPPER in Vercel → Settings → Environment Variables and redeploy before issuing activation codes.',
+      requestId,
+    });
     return;
   }
 
@@ -664,14 +949,21 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
       .eq('id', studentId)
       .maybeSingle();
 
-    if (studentErr || !student) {
-      res.status(404).json({ error: 'Student record not found.' });
+    if (studentErr) {
+      logError('admin-activation-code', 'STUDENT_LOOKUP_FAILED', studentErr, { requestId, studentId });
+      res.status(500).json({ error: 'Unable to look up student record.', requestId });
+      return;
+    }
+
+    if (!student) {
+      res.status(404).json({ error: 'Student record not found.', requestId });
       return;
     }
 
     if (student.payment_status !== 'PAID') {
       res.status(400).json({
         error: 'Class dues must be approved as PAID before generating an activation code.',
+        requestId,
       });
       return;
     }
@@ -679,6 +971,7 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
     if (!isCivilEngineeringDepartment(student.department) || student.level !== 100) {
       res.status(400).json({
         error: 'Activation codes can only be issued for 100-level Civil & Construction Engineering students.',
+        requestId,
       });
       return;
     }
@@ -686,11 +979,11 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
     if (student.activation_status === 'ACTIVATED') {
       res.status(400).json({
         error: 'This student account is already activated. Generate a password recovery code instead if needed.',
+        requestId,
       });
       return;
     }
 
-    // Check if an unused, non-revoked activation code already exists
     const { data: existingActive } = await supabase
       .from('activation_codes')
       .select('id, expires_at')
@@ -701,7 +994,6 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
       .maybeSingle();
 
     if (existingActive) {
-      // If expired, auto-revoke it cleanly; if still valid, ask admin to use Revoke & Replace
       if (new Date(existingActive.expires_at).getTime() <= Date.now()) {
         await supabase
           .from('activation_codes')
@@ -710,23 +1002,32 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
       } else {
         res.status(409).json({
           error: 'An unused activation code already exists for this student. Use Revoke & Replace to issue a new code.',
+          requestId,
         });
         return;
       }
     }
 
-    const generated = await insertUniqueActivationCode(studentId, 'ACTIVATION', req.authUser.id);
+    const generated = await insertUniqueActivationCode(
+      studentId,
+      'ACTIVATION',
+      req.authUser.id,
+      requestId,
+    );
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'ACTIVATION_CODE_GENERATED',
-      target_type: 'student',
-      target_id: studentId,
+      targetType: 'student',
+      targetId: studentId,
+      outcome: 'SUCCESS',
+      summary: `Generated single-use activation code (30-day expiry) for ${student.first_name} ${student.surname} (${student.matric_number}).`,
       details: {
         matric_number: student.matric_number,
+        code_id: generated.codeRecord.id,
         expires_at: generated.codeRecord.expires_at,
       },
-      ip_address: req.ip || null,
     });
 
     res.status(201).json({
@@ -738,21 +1039,26 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
         surname: student.surname,
         matricNumber: student.matric_number,
       },
+      requestId,
     });
   } catch (err) {
+    logError('admin-activation-code', 'GENERATE_FAILED', err, {
+      requestId,
+      adminId: req.authUser.id,
+      studentId,
+    });
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Unable to generate activation code.',
+      requestId,
     });
   }
 });
 
-/**
- * Revokes any unused activation code for a student, and optionally generates a replacement.
- */
 router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
@@ -766,8 +1072,17 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
       .eq('id', studentId)
       .maybeSingle();
 
-    if (studentErr || !student) {
-      res.status(404).json({ error: 'Student record not found.' });
+    if (studentErr) {
+      logError('admin-activation-code-revoke', 'STUDENT_LOOKUP_FAILED', studentErr, {
+        requestId,
+        studentId,
+      });
+      res.status(500).json({ error: 'Unable to look up student record.', requestId });
+      return;
+    }
+
+    if (!student) {
+      res.status(404).json({ error: 'Student record not found.', requestId });
       return;
     }
 
@@ -782,27 +1097,34 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
       .select('id');
 
     if (revokeErr) {
-      res.status(500).json({ error: 'Unable to revoke existing activation code.' });
+      logError('admin-activation-code-revoke', 'REVOKE_FAILED', revokeErr, {
+        requestId,
+        studentId,
+      });
+      res.status(500).json({ error: 'Unable to revoke existing activation code.', requestId });
       return;
     }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'ACTIVATION_CODE_REVOKED',
-      target_type: 'student',
-      target_id: studentId,
+      targetType: 'student',
+      targetId: studentId,
+      outcome: 'REVOKED',
+      summary: `Revoked ${revokedRows?.length || 0} unused activation code(s) for ${student.first_name} ${student.surname} (${student.matric_number}).`,
       details: {
         matric_number: student.matric_number,
         revokedCount: revokedRows?.length || 0,
         replaced: replace,
       },
-      ip_address: req.ip || null,
     });
 
     if (!replace) {
       res.json({
         revokedCount: revokedRows?.length || 0,
         plaintextCode: null,
+        requestId,
       });
       return;
     }
@@ -810,6 +1132,7 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
     if (student.payment_status !== 'PAID') {
       res.status(400).json({
         error: 'Previous code revoked, but replacement requires approved PAID class dues.',
+        requestId,
       });
       return;
     }
@@ -817,22 +1140,47 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
     if (student.activation_status === 'ACTIVATED') {
       res.status(400).json({
         error: 'Cannot issue activation replacement because account is already activated.',
+        requestId,
       });
       return;
     }
 
-    const generated = await insertUniqueActivationCode(studentId, 'ACTIVATION', req.authUser.id);
+    const envCfg = getEnvConfig();
+    if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+      logError(
+        'admin-activation-code-revoke',
+        'CODE_PEPPER_MISSING_ON_VERCEL',
+        new Error('CODE_PEPPER is not set in Vercel environment variables'),
+        { requestId, adminId: req.authUser.id, studentId },
+      );
+      res.status(503).json({
+        error:
+          'Previous code revoked, but a replacement code cannot be generated until CODE_PEPPER is configured in Vercel Environment Variables and redeployed.',
+        requestId,
+      });
+      return;
+    }
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    const generated = await insertUniqueActivationCode(
+      studentId,
+      'ACTIVATION',
+      req.authUser.id,
+      requestId,
+    );
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'ACTIVATION_CODE_REPLACED',
-      target_type: 'student',
-      target_id: studentId,
+      targetType: 'student',
+      targetId: studentId,
+      outcome: 'SUCCESS',
+      summary: `Issued replacement single-use activation code for ${student.first_name} ${student.surname} (${student.matric_number}).`,
       details: {
         matric_number: student.matric_number,
+        code_id: generated.codeRecord.id,
         expires_at: generated.codeRecord.expires_at,
       },
-      ip_address: req.ip || null,
     });
 
     res.status(201).json({
@@ -845,21 +1193,42 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
         surname: student.surname,
         matricNumber: student.matric_number,
       },
+      requestId,
     });
   } catch (err) {
+    logError('admin-activation-code-revoke', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+      studentId,
+    });
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Unable to revoke and replace activation code.',
+      requestId,
     });
   }
 });
 
-/**
- * Generates a single-use CCE-XXXX-XXX password recovery code for an activated student.
- */
 router.post('/students/:id/recovery-code', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const envCfg = getEnvConfig();
+  if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+    logError(
+      'admin-recovery-code',
+      'CODE_PEPPER_MISSING_ON_VERCEL',
+      new Error('CODE_PEPPER is not set in Vercel environment variables'),
+      { requestId, adminId: req.authUser.id, studentId: req.params.id },
+    );
+    res.status(503).json({
+      error:
+        'CODE_PEPPER is not configured in Vercel Environment Variables. Add CODE_PEPPER in Vercel → Settings → Environment Variables and redeploy before issuing recovery codes.',
+      requestId,
+    });
     return;
   }
 
@@ -871,17 +1240,25 @@ router.post('/students/:id/recovery-code', async (req: AuthenticatedRequest, res
       .eq('id', studentId)
       .maybeSingle();
 
-    if (studentErr || !student) {
-      res.status(404).json({ error: 'Student record not found.' });
+    if (studentErr) {
+      logError('admin-recovery-code', 'STUDENT_LOOKUP_FAILED', studentErr, { requestId, studentId });
+      res.status(500).json({ error: 'Unable to look up student record.', requestId });
+      return;
+    }
+
+    if (!student) {
+      res.status(404).json({ error: 'Student record not found.', requestId });
       return;
     }
 
     if (student.activation_status !== 'ACTIVATED') {
-      res.status(400).json({ error: 'Recovery codes are only for already-activated student accounts.' });
+      res.status(400).json({
+        error: 'Recovery codes are only for already-activated student accounts.',
+        requestId,
+      });
       return;
     }
 
-    // Revoke any older unused recovery code first
     await supabase
       .from('activation_codes')
       .update({ revoked_at: new Date().toISOString() })
@@ -890,15 +1267,26 @@ router.post('/students/:id/recovery-code', async (req: AuthenticatedRequest, res
       .is('used_at', null)
       .is('revoked_at', null);
 
-    const generated = await insertUniqueActivationCode(studentId, 'RECOVERY', req.authUser.id);
+    const generated = await insertUniqueActivationCode(
+      studentId,
+      'RECOVERY',
+      req.authUser.id,
+      requestId,
+    );
 
-    await supabase.from('audit_logs').insert({
-      actor_id: req.authUser.id,
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
       action: 'RECOVERY_CODE_GENERATED',
-      target_type: 'student',
-      target_id: studentId,
-      details: { matric_number: student.matric_number },
-      ip_address: req.ip || null,
+      targetType: 'student',
+      targetId: studentId,
+      outcome: 'SUCCESS',
+      summary: `Generated single-use password recovery code for ${student.first_name} ${student.surname} (${student.matric_number}).`,
+      details: {
+        matric_number: student.matric_number,
+        code_id: generated.codeRecord.id,
+        expires_at: generated.codeRecord.expires_at,
+      },
     });
 
     res.status(201).json({
@@ -910,10 +1298,17 @@ router.post('/students/:id/recovery-code', async (req: AuthenticatedRequest, res
         surname: student.surname,
         matricNumber: student.matric_number,
       },
+      requestId,
     });
   } catch (err) {
+    logError('admin-recovery-code', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+      studentId,
+    });
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Unable to generate recovery code.',
+      requestId,
     });
   }
 });

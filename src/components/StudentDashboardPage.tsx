@@ -15,7 +15,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type { PortalRoute, StudentDashboardData } from '../types/portal.ts';
-import { readApiResponse } from '../utils/api.ts';
+import { logClientError, readApiResponse } from '../utils/api.ts';
 
 interface StudentDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -53,12 +53,17 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
         return;
       }
       setData(parsed.data);
-    } catch {
-      setError('Network error loading your dashboard.');
+    } catch (err) {
+      logClientError('student-dashboard', 'LOAD_DASHBOARD_NETWORK_ERROR', err, {
+        endpoint: '/api/student/dashboard',
+        matricNumber: user?.matricNumber || null,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      setError(`Network error loading your dashboard (${detail}).`);
     } finally {
       setLoading(false);
     }
-  }, [authFetch]);
+  }, [authFetch, user?.matricNumber]);
 
   useEffect(() => {
     if (!user || user.role !== 'student') {

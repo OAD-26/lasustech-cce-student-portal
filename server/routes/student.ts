@@ -1,32 +1,65 @@
 import { Router, type Response } from 'express';
+import { getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
 import { requireStudent, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getRequestId, logError, logWarn } from '../utils/logger.ts';
 
 const router = Router();
 
 router.use(requireStudent);
 
 router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
+
   if (!supabase || !req.authUser) {
-    res.status(500).json({ error: 'Database is not connected.' });
+    const envStatus = getEnvStatus();
+    logError('student-dashboard', 'SUPABASE_OR_AUTH_UNAVAILABLE', new Error('Missing client or authUser'), {
+      requestId,
+      hasAuthUser: Boolean(req.authUser),
+      missingVars: envStatus.missingVars,
+    });
+    res.status(500).json({ error: 'Database is not connected.', requestId });
     return;
   }
 
   try {
     const { data: student, error: studentErr } = await supabase
       .from('students')
-      .select('id, first_name, surname, matric_number, department, level, payment_status, activation_status')
+      .select('id, first_name, surname, other_names, matric_number, department, level, payment_status, activation_status')
       .eq('user_id', req.authUser.id)
       .maybeSingle();
 
-    if (studentErr || !student) {
-      res.status(404).json({ error: 'Student profile not found.' });
+    if (studentErr) {
+      logError('student-dashboard', 'STUDENT_QUERY_FAILED', studentErr, {
+        requestId,
+        userId: req.authUser.id,
+        matricNumber: req.authUser.matricNumber,
+      });
+      res.status(500).json({ error: 'Unable to load student profile.', requestId });
+      return;
+    }
+
+    if (!student) {
+      logWarn('student-dashboard', 'STUDENT_RECORD_NOT_FOUND', {
+        requestId,
+        userId: req.authUser.id,
+        matricNumber: req.authUser.matricNumber,
+      });
+      res.status(404).json({ error: 'Student profile not found.', requestId });
       return;
     }
 
     if (student.activation_status !== 'ACTIVATED' || student.payment_status !== 'PAID') {
-      res.status(401).json({ error: 'Active paid student access required.' });
+      logWarn('student-dashboard', 'STUDENT_ACCESS_DENIED_STATUS', {
+        requestId,
+        userId: req.authUser.id,
+        studentId: student.id,
+        matricNumber: student.matric_number,
+        activationStatus: student.activation_status,
+        paymentStatus: student.payment_status,
+      });
+      res.status(401).json({ error: 'Active paid student access required.', requestId });
       return;
     }
 
@@ -50,14 +83,39 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
         .maybeSingle(),
     ]);
 
+    if (announcementsRes.error) {
+      logError('student-dashboard', 'ANNOUNCEMENTS_FETCH_FAILED', announcementsRes.error, {
+        requestId,
+        studentId: student.id,
+      });
+    }
+    if (coursesRes.error) {
+      logError('student-dashboard', 'COURSES_FETCH_FAILED', coursesRes.error, {
+        requestId,
+        studentId: student.id,
+        level: student.level,
+      });
+    }
+    if (settingsRes.error) {
+      logError('student-dashboard', 'SETTINGS_FETCH_FAILED', settingsRes.error, {
+        requestId,
+        studentId: student.id,
+      });
+    }
+
     res.json({
       student,
       announcements: announcementsRes.data || [],
       courses: coursesRes.data || [],
       support: settingsRes.data || null,
     });
-  } catch {
-    res.status(500).json({ error: 'Unable to load student dashboard.' });
+  } catch (err) {
+    logError('student-dashboard', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      userId: req.authUser.id,
+      matricNumber: req.authUser.matricNumber,
+    });
+    res.status(500).json({ error: 'Unable to load student dashboard.', requestId });
   }
 });
 
