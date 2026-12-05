@@ -23,18 +23,65 @@ export interface SetupStatus {
   connected: boolean;
   schemaReady: boolean;
   needsUpgradeMigration?: boolean;
+  needsMediaUpgradeMigration?: boolean;
   hasAdmin: boolean;
   env: EnvStatus;
   message: string;
 }
 
+export type AnnouncementCategory =
+  | 'general'
+  | 'urgent'
+  | 'academic'
+  | 'practical'
+  | 'timetable'
+  | 'administrative';
+
 export interface PublicAnnouncement {
   id: string;
   title: string;
   body: string;
-  category: 'general' | 'urgent' | 'academic' | 'practical' | 'timetable' | 'administrative';
+  category: AnnouncementCategory;
+  is_public: boolean;
   is_pinned: boolean;
   published_at: string;
+  created_at?: string;
+  media_type?: 'none' | 'image' | 'video';
+  media_bucket?: string | null;
+  media_path?: string | null;
+  media_mime_type?: string | null;
+  media_file_name?: string | null;
+  external_media_url?: string | null;
+  media_signed_url?: string | null;
+}
+
+export type TimetableScheduleType =
+  | 'lecture'
+  | 'practical'
+  | 'university_timetable'
+  | 'exam'
+  | 'lecturer_notice';
+
+export interface TimetableNoticeRecord {
+  id: string;
+  schedule_type: TimetableScheduleType;
+  title: string | null;
+  course_code: string;
+  course_title: string;
+  lecturer_name: string;
+  venue: string;
+  day_of_week: string;
+  start_time: string;
+  end_time: string;
+  specific_date: string | null;
+  notes: string | null;
+  is_public: boolean;
+  attachment_bucket: string | null;
+  attachment_path: string | null;
+  attachment_mime_type: string | null;
+  attachment_file_name: string | null;
+  attachment_signed_url: string | null;
+  created_at?: string;
 }
 
 export interface PublicSettings {
@@ -50,6 +97,7 @@ export interface PublicOverview {
   schemaReady: boolean;
   settings: PublicSettings | null;
   announcements: PublicAnnouncement[];
+  timetables?: TimetableNoticeRecord[];
 }
 
 export interface AuthUser {
@@ -170,11 +218,13 @@ export interface AdminOverview {
   settings: PortalSettingsRecord | null;
   auditLogs: AuditLogRecord[];
   codePepperConfigured?: boolean;
+  mediaSchemaUpgraded?: boolean;
 }
 
 export interface StudentDashboardData {
   student: StudentRecord;
   announcements: PublicAnnouncement[];
+  timetables?: TimetableNoticeRecord[];
   courses: {
     id: string;
     course_code: string;

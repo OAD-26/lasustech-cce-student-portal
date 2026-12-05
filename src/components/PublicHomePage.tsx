@@ -10,7 +10,9 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { PortalRoute, PublicOverview } from '../types/portal.ts';
+import type { PortalRoute, PublicOverview, TimetableScheduleType } from '../types/portal.ts';
+import { formatScheduleTypeLabel } from './AdminTimetablesPanel.tsx';
+import { AnnouncementMediaPreview, TimetableAttachmentPreview } from './MediaPreview.tsx';
 
 interface PublicHomePageProps {
   overview: PublicOverview | null;
@@ -37,6 +39,7 @@ export function PublicHomePage({
 }: PublicHomePageProps) {
   const [heroImgError, setHeroImgError] = useState(false);
   const [labImgError, setLabImgError] = useState(false);
+  const [timetableFilter, setTimetableFilter] = useState<'ALL' | TimetableScheduleType>('ALL');
 
   const supportEmail = overview?.settings?.support_email || 'cce100.support@example.edu.ng';
   const supportOffice =
@@ -311,13 +314,112 @@ export function PublicHomePage({
                       <h3 className="mt-2 font-display text-lg font-semibold text-[#0B1F3A]">
                         {item.title}
                       </h3>
-                      <p className="mt-2 text-sm leading-relaxed text-slate-600">{item.body}</p>
+                      <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                        {item.body}
+                      </p>
+                      <AnnouncementMediaPreview
+                        mediaType={item.media_type}
+                        mediaUrl={item.media_signed_url || item.external_media_url}
+                        title={item.title}
+                        fileName={item.media_file_name}
+                      />
                     </div>
                   </article>
                 ))}
               </div>
             )}
           </div>
+
+          {/* Public Timetables & Lecturer Notices (when marked Public by Admin) */}
+          {overview?.connected &&
+            overview?.schemaReady &&
+            overview.timetables &&
+            overview.timetables.length > 0 && (
+              <div className="mt-12 border-t border-slate-200 pt-10">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                  <div>
+                    <p className="text-sm font-medium text-[#A87E15]">
+                      Academic Schedules &amp; Memos
+                    </p>
+                    <h3 className="mt-1 font-display text-xl font-bold tracking-tight text-[#0B1F3A] sm:text-2xl">
+                      Timetables &amp; Lecturer Notices
+                    </h3>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+                    {(
+                      [
+                        { id: 'ALL', label: 'All' },
+                        { id: 'lecture', label: 'Lectures' },
+                        { id: 'practical', label: 'Practicals' },
+                        { id: 'university_timetable', label: 'University TT' },
+                        { id: 'exam', label: 'Exams' },
+                        { id: 'lecturer_notice', label: 'Lecturer Notices' },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setTimetableFilter(tab.id)}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                          timetableFilter === tab.id
+                            ? 'bg-white text-[#0B1F3A] shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {overview.timetables
+                    .filter((t) => timetableFilter === 'ALL' || t.schedule_type === timetableFilter)
+                    .map((item) => (
+                      <article
+                        key={item.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/50 p-5"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                          <span className="font-semibold text-[#A87E15]">
+                            {formatScheduleTypeLabel(item.schedule_type)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono font-semibold text-[#0B1F3A]">
+                            {item.course_code}
+                          </span>
+                        </div>
+                        <h4 className="mt-1.5 font-display text-base font-semibold text-[#0B1F3A]">
+                          {item.title || item.course_title}
+                        </h4>
+                        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+                          <span>{item.lecturer_name}</span>
+                          <span>{item.venue}</span>
+                          <span>
+                            {item.day_of_week}
+                            {item.start_time && item.start_time !== '—'
+                              ? ` · ${item.start_time} – ${item.end_time}`
+                              : ''}
+                            {item.specific_date ? ` (${item.specific_date})` : ''}
+                          </span>
+                        </div>
+                        {item.notes && (
+                          <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                            {item.notes}
+                          </p>
+                        )}
+                        <TimetableAttachmentPreview
+                          url={item.attachment_signed_url}
+                          mimeType={item.attachment_mime_type}
+                          fileName={item.attachment_file_name}
+                          title={item.title || item.course_title}
+                        />
+                      </article>
+                    ))}
+                </div>
+              </div>
+            )}
         </div>
       </section>
 

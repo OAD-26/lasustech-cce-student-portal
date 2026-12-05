@@ -1,6 +1,10 @@
 import { Router, type Request, type Response } from 'express';
 import { getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
+import {
+  fetchAnnouncementsWithMedia,
+  fetchTimetableNotices,
+} from '../utils/contentStore.ts';
 import { getRequestId, logError, logWarn } from '../utils/logger.ts';
 
 const router = Router();
@@ -21,6 +25,7 @@ router.get('/overview', async (req: Request, res: Response) => {
       schemaReady: false,
       settings: null,
       announcements: [],
+      timetables: [],
     });
     return;
   }
@@ -42,21 +47,25 @@ router.get('/overview', async (req: Request, res: Response) => {
         schemaReady: false,
         settings: null,
         announcements: [],
+        timetables: [],
       });
       return;
     }
 
-    const { data: announcements, error: annError } = await supabase
-      .from('announcements')
-      .select('id, title, body, category, is_pinned, published_at')
-      .eq('is_public', true)
-      .lte('published_at', new Date().toISOString())
-      .order('is_pinned', { ascending: false })
-      .order('published_at', { ascending: false })
-      .limit(6);
+    const [annResult, ttResult] = await Promise.all([
+      fetchAnnouncementsWithMedia(supabase, {
+        publicOnly: true,
+        onlyPublished: true,
+        limit: 12,
+      }),
+      fetchTimetableNotices(supabase, {
+        publicOnly: true,
+        limit: 30,
+      }),
+    ]);
 
-    if (annError) {
-      logError('public-overview', 'ANNOUNCEMENTS_QUERY_FAILED', annError, {
+    if (annResult.error) {
+      logError('public-overview', 'ANNOUNCEMENTS_QUERY_FAILED', annResult.error, {
         requestId,
         table: 'announcements',
       });
@@ -65,15 +74,24 @@ router.get('/overview', async (req: Request, res: Response) => {
         schemaReady: false,
         settings: settings || null,
         announcements: [],
+        timetables: [],
       });
       return;
+    }
+
+    if (ttResult.error) {
+      logWarn('public-overview', 'TIMETABLES_QUERY_FAILED', {
+        requestId,
+        error: ttResult.error.message,
+      });
     }
 
     res.json({
       connected: true,
       schemaReady: true,
       settings: settings || null,
-      announcements: announcements || [],
+      announcements: annResult.items,
+      timetables: ttResult.items,
     });
   } catch (err) {
     logError('public-overview', 'UNEXPECTED_EXCEPTION', err, { requestId });
@@ -82,6 +100,7 @@ router.get('/overview', async (req: Request, res: Response) => {
       schemaReady: false,
       settings: null,
       announcements: [],
+      timetables: [],
       requestId,
     });
   }

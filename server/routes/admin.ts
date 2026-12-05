@@ -20,10 +20,13 @@ import {
   logWarn,
   writeDetailedAuditLog,
 } from '../utils/logger.ts';
+import { checkMediaSchemaUpgraded } from '../utils/contentStore.ts';
+import adminContentRoutes from './adminContent.ts';
 
 const router = Router();
 
 router.use(requireAdmin);
+router.use(adminContentRoutes);
 
 async function insertUniqueActivationCode(
   studentId: string,
@@ -189,6 +192,8 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       }
     }
 
+    const mediaSchemaUpgraded = await checkMediaSchemaUpgraded(supabase);
+
     res.json({
       stats: {
         totalStudents: totalStudentsRes.count || 0,
@@ -203,6 +208,7 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       settings: settingsRes.data || null,
       auditLogs: auditLogsRes.data || [],
       codePepperConfigured: getEnvConfig().codePepperConfigured,
+      mediaSchemaUpgraded,
     });
   } catch (err) {
     logError('admin-overview', 'UNEXPECTED_EXCEPTION', err, {

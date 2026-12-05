@@ -192,10 +192,25 @@ router.get('/status', async (req: AuthenticatedRequest, res: Response) => {
       return;
     }
 
+    const { error: mediaColumnsError } = await supabase
+      .from('announcements')
+      .select('id, media_type, media_bucket, media_path')
+      .limit(1);
+
+    const { error: timetableColumnsError } = await supabase
+      .from('timetables')
+      .select('id, title, is_public, attachment_path')
+      .limit(1);
+
+    const needsMediaUpgradeMigration =
+      isMissingRelationOrColumn(mediaColumnsError) ||
+      isMissingRelationOrColumn(timetableColumnsError);
+
     logInfo('setup-status', 'CHECK_OK', {
       requestId,
       actorId: req.authUser?.id || null,
       adminCount: adminCount || 0,
+      needsMediaUpgradeMigration,
       runtimeSource: envStatus.runtimeSource,
     });
 
@@ -203,9 +218,12 @@ router.get('/status', async (req: AuthenticatedRequest, res: Response) => {
       connected: true,
       schemaReady: true,
       needsUpgradeMigration: false,
+      needsMediaUpgradeMigration,
       hasAdmin: (adminCount || 0) > 0,
       env: envStatus,
-      message: 'Supabase PostgreSQL and Auth are connected and ready.',
+      message: needsMediaUpgradeMigration
+        ? 'Core tables are ready. Optional migration 004_announcements_media_and_timetables.sql is available to enable native media & timetable columns.'
+        : 'Supabase PostgreSQL and Auth are connected and ready.',
       requestId,
     });
   } catch (err) {
@@ -227,7 +245,13 @@ router.get('/status', async (req: AuthenticatedRequest, res: Response) => {
 
 router.get('/migration-sql', async (req: AuthenticatedRequest, res: Response) => {
   const requestId = getRequestId(req);
-  const requested = req.query.file === '003' ? '003_matric_and_admin_auth.sql' : '001_initial_schema.sql';
+  const fileParam = String(req.query.file || '001');
+  const requested =
+    fileParam === '004'
+      ? '004_announcements_media_and_timetables.sql'
+      : fileParam === '003'
+        ? '003_matric_and_admin_auth.sql'
+        : '001_initial_schema.sql';
   const migrationsDir = path.resolve(process.cwd(), 'supabase', 'migrations');
   const sqlPath = path.resolve(migrationsDir, requested);
 

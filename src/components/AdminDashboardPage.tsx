@@ -33,12 +33,21 @@ import type {
   StudentRecord,
 } from '../types/portal.ts';
 import { logClientError, readApiResponse } from '../utils/api.ts';
+import { AdminAnnouncementsPanel } from './AdminAnnouncementsPanel.tsx';
+import { AdminTimetablesPanel } from './AdminTimetablesPanel.tsx';
 
 interface AdminDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
 }
 
-type AdminSection = 'overview' | 'students' | 'payments' | 'settings' | 'roadmap';
+type AdminSection =
+  | 'overview'
+  | 'students'
+  | 'payments'
+  | 'announcements'
+  | 'timetables'
+  | 'settings'
+  | 'roadmap';
 
 interface CsvPreviewRow {
   first_name: string;
@@ -900,8 +909,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     { id: 'overview', label: 'Overview & Audit Log', icon: LayoutDashboard },
     { id: 'students', label: 'Students & CSV Import', icon: Users },
     { id: 'payments', label: 'Dues & Activation Codes', icon: KeyRound },
+    { id: 'announcements', label: 'Public Announcements', icon: Megaphone },
+    { id: 'timetables', label: 'Timetables & Notices', icon: Calendar },
     { id: 'settings', label: 'Portal Settings', icon: Settings },
-    { id: 'roadmap', label: 'Phase 3–4 Modules', icon: Activity },
+    { id: 'roadmap', label: 'Phase 4 Modules', icon: Activity },
   ];
 
   return (
@@ -2090,6 +2101,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
             </div>
           )}
 
+          {section === 'announcements' && (
+            <AdminAnnouncementsPanel authFetch={authFetch} onStatsChanged={loadAll} />
+          )}
+
+          {section === 'timetables' && <AdminTimetablesPanel authFetch={authFetch} />}
+
           {section === 'settings' && (
             <section className="max-w-2xl rounded-xl border border-slate-200 bg-white p-6">
               <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
@@ -2168,23 +2185,26 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
             <section className="grid grid-cols-1 gap-5 md:grid-cols-2">
               {[
                 {
-                  phase: 'Phase 3',
-                  title: 'Announcements & Read Receipts',
+                  phase: 'Active Now',
+                  title: 'Public Announcements (Image & Video)',
                   icon: Megaphone,
+                  actionSection: 'announcements' as const,
                   summary:
-                    'Publish pinned notices, timetable changes, and practical reminders with student read tracking.',
+                    'Publish pinned notices, orientation photos, and announcement videos directly to the public homepage and Student Dashboard.',
                 },
                 {
-                  phase: 'Phase 3',
-                  title: 'Lecture & Practical Timetables',
+                  phase: 'Active Now',
+                  title: 'Timetables & Lecturer Notices',
                   icon: Calendar,
+                  actionSection: 'timetables' as const,
                   summary:
-                    'Manage weekly lecture slots, practical lab schedules, lecturers, and venue assignments.',
+                    'Manage departmental lectures, practical labs, university general timetables, exam schedules, and lecturer notices.',
                 },
                 {
                   phase: 'Phase 4',
                   title: 'Course Materials & Past Questions',
                   icon: BookOpen,
+                  actionSection: null,
                   summary:
                     'Upload protected PDFs and lecture notes grouped under CEE 101, PHY 107, COS 101, and MTH 101.',
                 },
@@ -2192,21 +2212,39 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   phase: 'Phase 4',
                   title: 'Departmental Media Centre',
                   icon: Activity,
+                  actionSection: null,
                   summary:
                     'Share verified departmental event photos, posters, and orientation videos via private storage.',
                 },
               ].map((item) => {
                 const Icon = item.icon;
                 return (
-                  <div key={item.title} className="rounded-xl border border-slate-200 bg-white p-6">
-                    <div className="flex items-center justify-between">
-                      <Icon className="h-5 w-5 text-[#A87E15]" />
-                      <span className="text-xs font-semibold text-slate-500">{item.phase}</span>
+                  <div key={item.title} className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <Icon className="h-5 w-5 text-[#A87E15]" />
+                        <span
+                          className={`text-xs font-semibold ${
+                            item.phase === 'Active Now' ? 'text-emerald-700' : 'text-slate-500'
+                          }`}
+                        >
+                          {item.phase}
+                        </span>
+                      </div>
+                      <h3 className="mt-3 font-display text-base font-semibold text-[#0B1F3A]">
+                        {item.title}
+                      </h3>
+                      <p className="mt-1.5 text-sm leading-relaxed text-slate-600">{item.summary}</p>
                     </div>
-                    <h3 className="mt-3 font-display text-base font-semibold text-[#0B1F3A]">
-                      {item.title}
-                    </h3>
-                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600">{item.summary}</p>
+                    {item.actionSection && (
+                      <button
+                        type="button"
+                        onClick={() => setSection(item.actionSection)}
+                        className="mt-4 inline-flex h-9 self-start items-center rounded-lg bg-[#0B1F3A] px-3.5 text-xs font-semibold text-white hover:bg-[#132E53]"
+                      >
+                        Open Workspace
+                      </button>
+                    )}
                   </div>
                 );
               })}

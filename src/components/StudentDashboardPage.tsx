@@ -16,6 +16,8 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type { PortalRoute, StudentDashboardData } from '../types/portal.ts';
 import { logClientError, readApiResponse } from '../utils/api.ts';
+import { formatScheduleTypeLabel } from './AdminTimetablesPanel.tsx';
+import { AnnouncementMediaPreview, TimetableAttachmentPreview } from './MediaPreview.tsx';
 
 interface StudentDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -23,9 +25,10 @@ interface StudentDashboardPageProps {
 
 type StudentSection =
   | 'announcements'
-  | 'materials'
   | 'lecture-timetable'
   | 'practical-timetable'
+  | 'university-notices'
+  | 'materials'
   | 'past-questions'
   | 'handouts'
   | 'media'
@@ -85,9 +88,10 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
 
   const navItems: { id: StudentSection; label: string; icon: typeof Megaphone }[] = [
     { id: 'announcements', label: 'Announcements', icon: Megaphone },
-    { id: 'materials', label: 'Course Materials', icon: BookOpen },
     { id: 'lecture-timetable', label: 'Lecture Timetable', icon: Calendar },
     { id: 'practical-timetable', label: 'Practical Timetable', icon: GraduationCap },
+    { id: 'university-notices', label: 'University TT & Notices', icon: FileText },
+    { id: 'materials', label: 'Course Materials', icon: BookOpen },
     { id: 'past-questions', label: 'Past Questions', icon: FileText },
     { id: 'handouts', label: 'Handouts', icon: FileText },
     { id: 'media', label: 'Media Centre', icon: ImageIcon },
@@ -247,19 +251,124 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
               ) : (
                 data.announcements.map((a) => (
                   <article key={a.id} className="rounded-xl border border-slate-200 bg-white p-6">
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                       <span className="capitalize font-medium text-[#A87E15]">{a.category}</span>
                       <span aria-hidden="true">·</span>
                       <time dateTime={a.published_at}>
-                        {new Date(a.published_at).toLocaleDateString('en-NG')}
+                        {new Date(a.published_at).toLocaleDateString('en-NG', {
+                          year: 'numeric',
+                          month: 'short',
+                          day: 'numeric',
+                        })}
                       </time>
+                      {a.is_pinned && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-[#0B1F3A]">Pinned</span>
+                        </>
+                      )}
                     </div>
                     <h2 className="mt-2 font-display text-lg font-semibold text-[#0B1F3A]">
                       {a.title}
                     </h2>
-                    <p className="mt-2 text-sm leading-relaxed text-slate-600">{a.body}</p>
+                    <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                      {a.body}
+                    </p>
+                    <AnnouncementMediaPreview
+                      mediaType={a.media_type}
+                      mediaUrl={a.media_signed_url || a.external_media_url}
+                      title={a.title}
+                      fileName={a.media_file_name}
+                    />
                   </article>
                 ))
+              )}
+            </div>
+          )}
+
+          {(section === 'lecture-timetable' ||
+            section === 'practical-timetable' ||
+            section === 'university-notices') && (
+            <div className="space-y-4">
+              {loading ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+                  Loading schedule...
+                </div>
+              ) : (
+                (() => {
+                  const allEntries = data?.timetables || [];
+                  const filteredEntries = allEntries.filter((entry) => {
+                    if (section === 'lecture-timetable') return entry.schedule_type === 'lecture';
+                    if (section === 'practical-timetable') {
+                      return entry.schedule_type === 'practical';
+                    }
+                    return (
+                      entry.schedule_type === 'university_timetable' ||
+                      entry.schedule_type === 'exam' ||
+                      entry.schedule_type === 'lecturer_notice'
+                    );
+                  });
+
+                  if (filteredEntries.length === 0) {
+                    return (
+                      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                        No entries published in this section yet. Check back once your class
+                        administration posts updates.
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                      {filteredEntries.map((item) => (
+                        <article
+                          key={item.id}
+                          className="rounded-xl border border-slate-200 bg-white p-5"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span className="font-semibold text-[#A87E15]">
+                              {formatScheduleTypeLabel(item.schedule_type)}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-[#0B1F3A]">
+                              {item.course_code}
+                            </span>
+                          </div>
+                          <h2 className="mt-1.5 font-display text-base font-semibold text-[#0B1F3A]">
+                            {item.title || item.course_title}
+                          </h2>
+                          {item.title && item.course_title && item.title !== item.course_title && (
+                            <p className="mt-0.5 text-xs font-medium text-slate-700">
+                              {item.course_title}
+                            </p>
+                          )}
+                          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+                            <span>Lecturer / Office: {item.lecturer_name}</span>
+                            <span>Venue: {item.venue}</span>
+                            <span>
+                              {item.day_of_week}
+                              {item.start_time && item.start_time !== '—'
+                                ? ` · ${item.start_time} – ${item.end_time}`
+                                : ''}
+                              {item.specific_date ? ` (${item.specific_date})` : ''}
+                            </span>
+                          </div>
+                          {item.notes && (
+                            <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                              {item.notes}
+                            </p>
+                          )}
+                          <TimetableAttachmentPreview
+                            url={item.attachment_signed_url}
+                            mimeType={item.attachment_mime_type}
+                            fileName={item.attachment_file_name}
+                            title={item.title || item.course_title}
+                          />
+                        </article>
+                      ))}
+                    </div>
+                  );
+                })()
               )}
             </div>
           )}
@@ -301,15 +410,18 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
           )}
 
           {section !== 'announcements' &&
+            section !== 'lecture-timetable' &&
+            section !== 'practical-timetable' &&
+            section !== 'university-notices' &&
             section !== 'academic-info' &&
             section !== 'support' && (
               <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
                 <p className="font-display text-base font-semibold text-[#0B1F3A]">
-                  Scheduled for Phases 3 &amp; 4
+                  Scheduled for Phase 4
                 </p>
                 <p className="mt-2 text-sm text-slate-600">
-                  Your account is verified and active. Course materials, past questions,
-                  timetables, and the media centre will appear here as Phases 3 and 4 are rolled out.
+                  Your account is verified and active. Course materials, past questions, and the
+                  media library will appear here as Phase 4 is rolled out.
                 </p>
               </div>
             )}

@@ -2,6 +2,10 @@ import { Router, type Response } from 'express';
 import { getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
 import { requireStudent, type AuthenticatedRequest } from '../middleware/auth.ts';
+import {
+  fetchAnnouncementsWithMedia,
+  fetchTimetableNotices,
+} from '../utils/contentStore.ts';
 import { getRequestId, logError, logWarn } from '../utils/logger.ts';
 
 const router = Router();
@@ -63,14 +67,16 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
       return;
     }
 
-    const [announcementsRes, coursesRes, settingsRes] = await Promise.all([
-      supabase
-        .from('announcements')
-        .select('id, title, body, category, is_pinned, published_at')
-        .lte('published_at', new Date().toISOString())
-        .order('is_pinned', { ascending: false })
-        .order('published_at', { ascending: false })
-        .limit(10),
+    const [announcementsRes, timetablesRes, coursesRes, settingsRes] = await Promise.all([
+      fetchAnnouncementsWithMedia(supabase, {
+        publicOnly: false,
+        onlyPublished: true,
+        limit: 30,
+      }),
+      fetchTimetableNotices(supabase, {
+        publicOnly: false,
+        limit: 100,
+      }),
       supabase
         .from('courses')
         .select('id, course_code, course_title, level, semester, units, description')
@@ -85,6 +91,12 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
 
     if (announcementsRes.error) {
       logError('student-dashboard', 'ANNOUNCEMENTS_FETCH_FAILED', announcementsRes.error, {
+        requestId,
+        studentId: student.id,
+      });
+    }
+    if (timetablesRes.error) {
+      logError('student-dashboard', 'TIMETABLES_FETCH_FAILED', timetablesRes.error, {
         requestId,
         studentId: student.id,
       });
@@ -105,7 +117,8 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
 
     res.json({
       student,
-      announcements: announcementsRes.data || [],
+      announcements: announcementsRes.items || [],
+      timetables: timetablesRes.items || [],
       courses: coursesRes.data || [],
       support: settingsRes.data || null,
     });
