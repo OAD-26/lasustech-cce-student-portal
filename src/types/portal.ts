@@ -154,6 +154,12 @@ export interface PaymentHistoryRecord {
   amount_ngn: number;
   payment_date: string;
   receipt_reference: string;
+  transaction_id?: string | null;
+  receipt_bucket?: string | null;
+  receipt_path?: string | null;
+  receipt_mime_type?: string | null;
+  receipt_file_name?: string | null;
+  receipt_signed_url?: string | null;
   status: 'APPROVED' | 'REJECTED';
   notes: string | null;
   created_at: string;

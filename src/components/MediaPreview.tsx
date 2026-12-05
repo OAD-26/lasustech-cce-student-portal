@@ -53,7 +53,7 @@ export function extractYouTubeEmbedUrl(url: string): string | null {
 export async function uploadPortalMediaFile(
   authFetch: (input: string, init?: RequestInit) => Promise<Response>,
   file: File,
-  bucket: 'announcement-attachments' | 'student-media',
+  bucket: 'announcement-attachments' | 'student-media' | 'payment-receipts',
 ): Promise<UploadedMediaRef> {
   const mimeType = file.type || 'application/octet-stream';
 

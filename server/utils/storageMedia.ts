@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-export type AllowedMediaBucket = 'announcement-attachments' | 'student-media';
+export type AllowedMediaBucket =
+  | 'announcement-attachments'
+  | 'student-media'
+  | 'payment-receipts';
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -26,7 +29,11 @@ export const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
 export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024; // 20 MB
 
 export function isAllowedBucket(bucket: unknown): bucket is AllowedMediaBucket {
-  return bucket === 'announcement-attachments' || bucket === 'student-media';
+  return (
+    bucket === 'announcement-attachments' ||
+    bucket === 'student-media' ||
+    bucket === 'payment-receipts'
+  );
 }
 
 export function classifyMimeType(
@@ -37,10 +44,10 @@ export function classifyMimeType(
   if (ALLOWED_IMAGE_MIME_TYPES.has(cleanMime)) {
     return { valid: true, kind: 'image', maxBytes: MAX_IMAGE_BYTES };
   }
-  if (ALLOWED_VIDEO_MIME_TYPES.has(cleanMime)) {
+  if (bucket !== 'payment-receipts' && ALLOWED_VIDEO_MIME_TYPES.has(cleanMime)) {
     return { valid: true, kind: 'video', maxBytes: MAX_VIDEO_BYTES };
   }
-  if (bucket === 'student-media' && ALLOWED_DOCUMENT_MIME_TYPES.has(cleanMime)) {
+  if ((bucket === 'student-media' || bucket === 'payment-receipts') && ALLOWED_DOCUMENT_MIME_TYPES.has(cleanMime)) {
     return { valid: true, kind: 'document', maxBytes: MAX_DOCUMENT_BYTES };
   }
   return {
@@ -50,7 +57,9 @@ export function classifyMimeType(
     reason:
       bucket === 'announcement-attachments'
         ? 'Announcements support JPG, PNG, WebP, GIF images and MP4, WebM, MOV videos.'
-        : 'Timetables and notices support JPG, PNG, WebP, GIF images, PDFs, and MP4/WebM/MOV videos.',
+        : bucket === 'payment-receipts'
+          ? 'Payment receipts support JPG, PNG, WebP, GIF images and PDF files.'
+          : 'Timetables and notices support JPG, PNG, WebP, GIF images, PDFs, and MP4/WebM/MOV videos.',
   };
 }
 
@@ -63,7 +72,10 @@ export function sanitizeUploadFileName(fileName: string): string {
   return cleaned || 'attachment';
 }
 
-export function buildStorageObjectPath(folder: 'announcements' | 'timetables', fileName: string): string {
+export function buildStorageObjectPath(
+  folder: 'announcements' | 'timetables' | 'receipts',
+  fileName: string,
+): string {
   const safeName = sanitizeUploadFileName(fileName);
   const stamp = Date.now();
   const nonce = crypto.randomBytes(6).toString('hex');
@@ -73,7 +85,7 @@ export function buildStorageObjectPath(folder: 'announcements' | 'timetables', f
 export function isValidStoragePath(storagePath: string): boolean {
   if (!storagePath || storagePath.length > 300) return false;
   if (storagePath.includes('..') || storagePath.startsWith('/')) return false;
-  return /^(announcements|timetables)\/[A-Za-z0-9._-]+$/.test(storagePath);
+  return /^(announcements|timetables|receipts)\/[A-Za-z0-9._-]+$/.test(storagePath);
 }
 
 export function sanitizeExternalHttpUrl(rawUrl: unknown): string | null {

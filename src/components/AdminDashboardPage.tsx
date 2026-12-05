@@ -7,6 +7,10 @@ import {
   Copy,
   CreditCard,
   Download,
+  ExternalLink,
+  Eye,
+  FileText,
+  Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -35,6 +39,7 @@ import type {
 import { logClientError, readApiResponse } from '../utils/api.ts';
 import { AdminAnnouncementsPanel } from './AdminAnnouncementsPanel.tsx';
 import { AdminTimetablesPanel } from './AdminTimetablesPanel.tsx';
+import { isSafeHttpUrl, uploadPortalMediaFile } from './MediaPreview.tsx';
 
 interface AdminDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -382,7 +387,21 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [payDate, setPayDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [payReceipt, setPayReceipt] = useState('');
   const [payNotes, setPayNotes] = useState('');
+  const [receiptFile, setReceiptFile] = useState<File | null>(null);
+  const [receiptPreviewUrl, setReceiptPreviewUrl] = useState<string | null>(null);
+  const [uploadingReceipt, setUploadingReceipt] = useState(false);
   const [submittingPayment, setSubmittingPayment] = useState(false);
+  const [previewReceiptPayment, setPreviewReceiptPayment] = useState<PaymentHistoryRecord | null>(null);
+
+  useEffect(() => {
+    if (!receiptFile || !receiptFile.type.startsWith('image/')) {
+      setReceiptPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(receiptFile);
+    setReceiptPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [receiptFile]);
 
   // One-time activation / recovery code reveal banner (displayed once only!)
   const [revealedCode, setRevealedCode] = useState<GeneratedCodePayload | null>(null);
@@ -724,10 +743,85 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     }
   };
 
+  const handleQuickPaymentStatus = async (
+    student: StudentRecord,
+    nextStatus: 'PAID' | 'UNPAID',
+  ) => {
+    setBusyStudentId(student.id);
+    try {
+      const response = await authFetch(`/api/admin/students/${student.id}/payment-status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentStatus: nextStatus }),
+      });
+      const parsed = await readApiResponse<{ paymentStatus?: string }>(response);
+      if (!parsed.ok) {
+        showToast('Could not update payment status', 'error', parsed.error || undefined);
+        return;
+      }
+      showToast(
+        nextStatus === 'PAID' ? 'Payment marked PAID' : 'Payment marked UNPAID',
+        nextStatus === 'PAID' ? 'success' : 'info',
+        `${student.first_name} ${student.surname} (${student.matric_number})`,
+      );
+      if (selectedPaymentStudent?.id === student.id) {
+        setSelectedPaymentStudent((prev) => (prev ? { ...prev, payment_status: nextStatus } : null));
+      }
+      await loadAll();
+    } catch (err) {
+      logClientError('admin-payments', 'QUICK_PAYMENT_STATUS_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${student.id}/payment-status`,
+        studentId: student.id,
+        nextStatus,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error updating payment status', 'error', detail);
+    } finally {
+      setBusyStudentId(null);
+    }
+  };
+
+  const handleReceiptFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
+      showToast('Unsupported receipt format', 'error', 'Upload a JPG, PNG, WebP, GIF image or PDF.');
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      showToast('Receipt file too large', 'error', 'Maximum file size is 20 MB.');
+      return;
+    }
+    setReceiptFile(file);
+  };
+
   const handleRecordPayment = async (decision: 'APPROVED' | 'REJECTED') => {
     if (!selectedPaymentStudent) return;
     setSubmittingPayment(true);
     try {
+      let uploadedReceipt: {
+        bucket: string;
+        path: string;
+        mimeType: string;
+        fileName: string;
+      } | null = null;
+
+      if (receiptFile) {
+        setUploadingReceipt(true);
+        try {
+          const uploaded = await uploadPortalMediaFile(authFetch, receiptFile, 'payment-receipts');
+          uploadedReceipt = {
+            bucket: uploaded.bucket,
+            path: uploaded.path,
+            mimeType: uploaded.mimeType,
+            fileName: uploaded.fileName,
+          };
+        } finally {
+          setUploadingReceipt(false);
+        }
+      }
+
       const response = await authFetch(`/api/admin/students/${selectedPaymentStudent.id}/payments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -735,8 +829,13 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           amountNgn: Number(payAmount),
           paymentDate: payDate,
           receiptReference: payReceipt,
+          transactionId: payReceipt,
           status: decision,
           notes: payNotes,
+          receiptBucket: uploadedReceipt?.bucket || null,
+          receiptPath: uploadedReceipt?.path || null,
+          receiptMimeType: uploadedReceipt?.mimeType || null,
+          receiptFileName: uploadedReceipt?.fileName || null,
         }),
       });
       const parsed = await readApiResponse(response);
@@ -751,6 +850,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       setSelectedPaymentStudent(null);
       setPayReceipt('');
       setPayNotes('');
+      setReceiptFile(null);
       await loadAll();
     } catch (err) {
       logClientError('admin-payments', 'RECORD_PAYMENT_NETWORK_ERROR', err, {
@@ -759,8 +859,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         decision,
       });
       const detail = err instanceof Error ? err.message : 'Connection failed';
-      showToast('Network error recording payment', 'error', detail);
+      showToast('Error recording payment', 'error', detail);
     } finally {
+      setUploadingReceipt(false);
       setSubmittingPayment(false);
     }
   };
@@ -1743,16 +1844,37 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                   {!eligibleDeptLevel ? ' (Ineligible — click Edit)' : ''}
                                 </p>
                               </td>
-                              <td
-                                className={`px-5 py-3 text-xs font-semibold ${
-                                  s.payment_status === 'PAID'
-                                    ? 'text-emerald-700'
-                                    : s.payment_status === 'REJECTED'
-                                      ? 'text-red-700'
-                                      : 'text-amber-700'
-                                }`}
-                              >
-                                {s.payment_status}
+                              <td className="px-5 py-3">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`text-xs font-semibold ${
+                                      s.payment_status === 'PAID'
+                                        ? 'text-emerald-700'
+                                        : s.payment_status === 'REJECTED'
+                                          ? 'text-red-700'
+                                          : 'text-amber-700'
+                                    }`}
+                                  >
+                                    {s.payment_status}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={busyStudentId === s.id}
+                                    onClick={() =>
+                                      handleQuickPaymentStatus(
+                                        s,
+                                        s.payment_status === 'PAID' ? 'UNPAID' : 'PAID',
+                                      )
+                                    }
+                                    className={`inline-flex h-7 items-center rounded-md border px-2 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                                      s.payment_status === 'PAID'
+                                        ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                        : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                    }`}
+                                  >
+                                    {s.payment_status === 'PAID' ? 'Mark Unpaid' : 'Mark Paid'}
+                                  </button>
+                                </div>
                               </td>
                               <td className={`px-5 py-3 text-xs ${readinessClass}`}>
                                 {readinessLabel}
@@ -1824,23 +1946,62 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               {/* Record Payment Drawer/Panel */}
               {selectedPaymentStudent && (
                 <section className="rounded-xl border border-slate-200 bg-white p-6">
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
                       <p className="text-xs font-semibold text-[#A87E15]">
-                        Approve or Reject Class Dues Payment
+                        Update Dues Status or Attach Optional Receipt
                       </p>
                       <h2 className="mt-1 font-display text-lg font-semibold text-[#0B1F3A]">
                         {selectedPaymentStudent.first_name} {selectedPaymentStudent.surname} ·{' '}
                         <span className="font-mono">{selectedPaymentStudent.matric_number}</span>
                       </h2>
+                      <p className="mt-1 text-xs text-slate-600">
+                        Current status:{' '}
+                        <span
+                          className={`font-semibold ${
+                            selectedPaymentStudent.payment_status === 'PAID'
+                              ? 'text-emerald-700'
+                              : selectedPaymentStudent.payment_status === 'REJECTED'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {selectedPaymentStudent.payment_status}
+                        </span>
+                      </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPaymentStudent(null)}
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyStudentId === selectedPaymentStudent.id}
+                        onClick={() =>
+                          handleQuickPaymentStatus(
+                            selectedPaymentStudent,
+                            selectedPaymentStudent.payment_status === 'PAID' ? 'UNPAID' : 'PAID',
+                          )
+                        }
+                        className={`inline-flex h-9 items-center rounded-lg border px-3 text-xs font-semibold disabled:opacity-50 ${
+                          selectedPaymentStudent.payment_status === 'PAID'
+                            ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                        }`}
+                      >
+                        Quick Toggle:{' '}
+                        {selectedPaymentStudent.payment_status === 'PAID'
+                          ? 'Set UNPAID'
+                          : 'Set PAID'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedPaymentStudent(null);
+                          setReceiptFile(null);
+                        }}
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
 
                   <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -1869,29 +2030,72 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-700">
-                        Receipt Reference
+                        Transaction Number / ID <span className="font-normal text-slate-500">(Optional)</span>
                       </label>
                       <input
                         type="text"
                         value={payReceipt}
                         onChange={(e) => setPayReceipt(e.target.value)}
-                        placeholder="e.g. RCP-2026-041"
+                        placeholder="Optional: Bank / OPay Ref / Receipt ID"
                         className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
                       />
                     </div>
                   </div>
 
-                  <div className="mt-3">
-                    <label className="block text-xs font-semibold text-slate-700">
-                      Notes (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={payNotes}
-                      onChange={(e) => setPayNotes(e.target.value)}
-                      placeholder="Verified physical receipt at CCE 100L desk"
-                      className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm"
-                    />
+                  <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Payment Receipt Image / PDF <span className="font-normal text-slate-500">(Optional)</span>
+                      </label>
+                      <div className="mt-1 flex flex-wrap items-center gap-3">
+                        <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3.5 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-100">
+                          <ImageIcon className="h-4 w-4 text-[#A87E15]" />
+                          <span>{receiptFile ? 'Change Receipt File' : 'Upload Receipt Image'}</span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp,image/gif,application/pdf"
+                            onChange={handleReceiptFileChange}
+                            className="hidden"
+                          />
+                        </label>
+                        {receiptFile && (
+                          <div className="flex items-center gap-2 text-xs text-slate-700">
+                            <span className="max-w-[180px] truncate font-medium">
+                              {receiptFile.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setReceiptFile(null)}
+                              className="text-xs font-semibold text-red-700 hover:underline"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {receiptPreviewUrl && (
+                        <div className="mt-2.5 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 p-2">
+                          <img
+                            src={receiptPreviewUrl}
+                            alt="Selected payment receipt preview"
+                            className="max-h-36 w-auto rounded object-contain"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Notes <span className="font-normal text-slate-500">(Optional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={payNotes}
+                        onChange={(e) => setPayNotes(e.target.value)}
+                        placeholder="e.g. Cash paid / Transfer verified at CCE 100L desk"
+                        className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm"
+                      />
+                    </div>
                   </div>
 
                   <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -1901,7 +2105,23 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       onClick={() => handleRecordPayment('APPROVED')}
                       className="inline-flex h-10 items-center rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
                     >
-                      Approve Payment (Mark PAID)
+                      {uploadingReceipt
+                        ? 'Uploading Receipt...'
+                        : submittingPayment
+                          ? 'Saving...'
+                          : 'Approve Payment (Mark PAID)'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingPayment || busyStudentId === selectedPaymentStudent.id}
+                      onClick={async () => {
+                        await handleQuickPaymentStatus(selectedPaymentStudent, 'UNPAID');
+                        setSelectedPaymentStudent(null);
+                        setReceiptFile(null);
+                      }}
+                      className="inline-flex h-10 items-center rounded-lg border border-amber-300 bg-amber-50 px-4 text-sm font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+                    >
+                      Mark UNPAID
                     </button>
                     <button
                       type="button"
@@ -1922,8 +2142,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     Student Dues &amp; Single-Use Activation Codes (CCE-XXXX-XXX)
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-600">
-                    Activation codes can only be generated after class dues are approved as PAID.
-                    Codes expire in 30 days and are displayed only once.
+                    Switch students between PAID and UNPAID in one click, or open Record Dues to attach an
+                    optional transaction ID or receipt image. Activation codes can be generated once PAID.
                   </p>
                 </div>
 
@@ -1937,7 +2157,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                         <tr>
                           <th className="px-5 py-3">Student</th>
-                          <th className="px-5 py-3">Dues</th>
+                          <th className="px-5 py-3">Dues Status</th>
                           <th className="px-5 py-3">Code Status</th>
                           <th className="px-5 py-3 text-right">Actions</th>
                         </tr>
@@ -1955,12 +2175,37 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                 </p>
                                 <p className="font-mono text-xs text-slate-500">{s.matric_number}</p>
                               </td>
-                              <td
-                                className={`px-5 py-3 text-xs font-semibold ${
-                                  s.payment_status === 'PAID' ? 'text-emerald-700' : 'text-amber-700'
-                                }`}
-                              >
-                                {s.payment_status}
+                              <td className="px-5 py-3">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`text-xs font-semibold ${
+                                      s.payment_status === 'PAID'
+                                        ? 'text-emerald-700'
+                                        : s.payment_status === 'REJECTED'
+                                          ? 'text-red-700'
+                                          : 'text-amber-700'
+                                    }`}
+                                  >
+                                    {s.payment_status}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={busyStudentId === s.id}
+                                    onClick={() =>
+                                      handleQuickPaymentStatus(
+                                        s,
+                                        s.payment_status === 'PAID' ? 'UNPAID' : 'PAID',
+                                      )
+                                    }
+                                    className={`inline-flex h-7 items-center rounded-md border px-2 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                                      s.payment_status === 'PAID'
+                                        ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                        : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                    }`}
+                                  >
+                                    {s.payment_status === 'PAID' ? 'Mark Unpaid' : 'Mark Paid'}
+                                  </button>
+                                </div>
                               </td>
                               <td className="px-5 py-3 text-xs text-slate-600">
                                 {s.activation_status === 'ACTIVATED' ? (
@@ -1980,11 +2225,16 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                 <div className="inline-flex flex-wrap items-center justify-end gap-2">
                                   <button
                                     type="button"
-                                    onClick={() => setSelectedPaymentStudent(s)}
+                                    onClick={() => {
+                                      setSelectedPaymentStudent(s);
+                                      setReceiptFile(null);
+                                      setPayReceipt('');
+                                      setPayNotes('');
+                                    }}
                                     className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                                   >
                                     <CreditCard className="h-3.5 w-3.5" />
-                                    Record Dues
+                                    Receipt / Details
                                   </button>
 
                                   {s.activation_status === 'ACTIVATED' ? (
@@ -1999,7 +2249,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                     </button>
                                   ) : s.payment_status !== 'PAID' ? (
                                     <span className="text-xs text-slate-400">
-                                      Approve dues first
+                                      Mark PAID to issue code
                                     </span>
                                   ) : hasActiveCode ? (
                                     <>
@@ -2047,11 +2297,13 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               <section className="rounded-xl border border-slate-200 bg-white">
                 <div className="border-b border-slate-200 px-5 py-4">
                   <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
-                    Payment History
+                    Payment History &amp; Uploaded Receipts
                   </h2>
                 </div>
                 {payments.length === 0 ? (
-                  <div className="p-6 text-sm text-slate-500">No payments recorded yet.</div>
+                  <div className="p-6 text-sm text-slate-500">
+                    No itemized payment receipts recorded yet.
+                  </div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-sm">
@@ -2059,7 +2311,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         <tr>
                           <th className="px-5 py-3">Student</th>
                           <th className="px-5 py-3">Amount</th>
-                          <th className="px-5 py-3">Receipt Ref</th>
+                          <th className="px-5 py-3">Transaction ID / Ref</th>
+                          <th className="px-5 py-3">Receipt</th>
                           <th className="px-5 py-3">Date</th>
                           <th className="px-5 py-3">Decision</th>
                         </tr>
@@ -2079,7 +2332,34 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                               ₦{p.amount_ngn.toLocaleString('en-NG')}
                             </td>
                             <td className="px-5 py-3 font-mono text-xs text-slate-700">
-                              {p.receipt_reference}
+                              {p.transaction_id || p.receipt_reference}
+                            </td>
+                            <td className="px-5 py-3 text-xs">
+                              {isSafeHttpUrl(p.receipt_signed_url) ? (
+                                p.receipt_mime_type === 'application/pdf' ? (
+                                  <a
+                                    href={p.receipt_signed_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                                  >
+                                    <FileText className="h-3.5 w-3.5 text-[#A87E15]" />
+                                    PDF Receipt
+                                    <ExternalLink className="h-3 w-3 text-slate-400" />
+                                  </a>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewReceiptPayment(p)}
+                                    className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                                  >
+                                    <Eye className="h-3.5 w-3.5 text-[#A87E15]" />
+                                    View Receipt
+                                  </button>
+                                )
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
                             </td>
                             <td className="px-5 py-3 text-xs text-slate-600 tabular-nums">
                               {p.payment_date}
@@ -2098,6 +2378,71 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   </div>
                 )}
               </section>
+
+              {/* Inline Receipt Image Preview Modal */}
+              {previewReceiptPayment && isSafeHttpUrl(previewReceiptPayment.receipt_signed_url) && (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Payment receipt preview"
+                  className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4"
+                >
+                  <div className="max-h-[90vh] w-full max-w-2xl overflow-auto rounded-xl border border-slate-200 bg-white p-5">
+                    <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-3">
+                      <div>
+                        <p className="text-xs font-semibold text-[#A87E15]">
+                          Uploaded Payment Receipt
+                        </p>
+                        <h3 className="mt-0.5 font-display text-base font-semibold text-[#0B1F3A]">
+                          {previewReceiptPayment.students?.first_name}{' '}
+                          {previewReceiptPayment.students?.surname} ·{' '}
+                          <span className="font-mono">
+                            {previewReceiptPayment.students?.matric_number}
+                          </span>
+                        </h3>
+                        <p className="mt-1 font-mono text-xs text-slate-600">
+                          ₦{previewReceiptPayment.amount_ngn.toLocaleString('en-NG')} ·{' '}
+                          {previewReceiptPayment.transaction_id ||
+                            previewReceiptPayment.receipt_reference}{' '}
+                          · {previewReceiptPayment.payment_date}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewReceiptPayment(null)}
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <div className="mt-4 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 p-2">
+                      <img
+                        src={previewReceiptPayment.receipt_signed_url}
+                        alt={previewReceiptPayment.receipt_file_name || 'Payment receipt'}
+                        referrerPolicy="no-referrer"
+                        className="mx-auto max-h-[60vh] w-auto object-contain"
+                      />
+                    </div>
+                    <div className="mt-4 flex items-center justify-end gap-3">
+                      <a
+                        href={previewReceiptPayment.receipt_signed_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 px-3.5 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                      >
+                        Open Original <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewReceiptPayment(null)}
+                        className="inline-flex h-9 items-center rounded-lg bg-[#0B1F3A] px-4 text-xs font-semibold text-white hover:bg-[#132E53]"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

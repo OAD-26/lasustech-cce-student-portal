@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { getEnvConfig } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
@@ -21,6 +22,12 @@ import {
   writeDetailedAuditLog,
 } from '../utils/logger.ts';
 import { checkMediaSchemaUpgraded } from '../utils/contentStore.ts';
+import {
+  createSignedReadUrl,
+  isSchemaUpgradeMissingError,
+  isValidStoragePath,
+  sanitizeUploadFileName,
+} from '../utils/storageMedia.ts';
 import adminContentRoutes from './adminContent.ts';
 
 const router = Router();
@@ -759,7 +766,8 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
   }
 
   const studentId = req.params.id;
-  const { firstName, surname, otherNames, department, level, activationStatus } = req.body || {};
+  const { firstName, surname, otherNames, department, level, activationStatus, paymentStatus } =
+    req.body || {};
 
   try {
     const { data: existing, error: findErr } = await supabase
@@ -794,6 +802,14 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
     }
     if (level !== undefined && [100, 200, 300, 400, 500].includes(Number(level))) {
       updates.level = Number(level);
+    }
+    if (
+      paymentStatus === 'PAID' ||
+      paymentStatus === 'UNPAID' ||
+      paymentStatus === 'PENDING' ||
+      paymentStatus === 'REJECTED'
+    ) {
+      updates.payment_status = paymentStatus;
     }
 
     if (activationStatus === 'SUSPENDED' || activationStatus === 'ACTIVATED') {
@@ -866,7 +882,216 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
   }
 });
 
-// Record and approve/reject manual class dues payment
+// Quick 1-click Paid / Unpaid status switcher (works locally & on Vercel without mandatory receipt)
+router.patch('/students/:id/payment-status', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const studentId = req.params.id;
+  const {
+    paymentStatus,
+    transactionId,
+    receiptReference,
+    amountNgn,
+    paymentDate,
+    notes,
+    receiptBucket,
+    receiptPath,
+    receiptMimeType,
+    receiptFileName,
+  } = req.body || {};
+
+  if (
+    paymentStatus !== 'PAID' &&
+    paymentStatus !== 'UNPAID' &&
+    paymentStatus !== 'PENDING' &&
+    paymentStatus !== 'REJECTED'
+  ) {
+    res.status(400).json({
+      error: 'Payment status must be PAID, UNPAID, PENDING, or REJECTED.',
+      requestId,
+    });
+    return;
+  }
+
+  let cleanReceiptBucket: string | null = null;
+  let cleanReceiptPath: string | null = null;
+  let cleanReceiptMime: string | null = null;
+  let cleanReceiptFileName: string | null = null;
+
+  if (typeof receiptPath === 'string' && receiptPath.trim()) {
+    const trimmedPath = receiptPath.trim();
+    if (
+      receiptBucket !== 'payment-receipts' ||
+      !isValidStoragePath(trimmedPath) ||
+      !trimmedPath.startsWith('receipts/')
+    ) {
+      res.status(400).json({ error: 'Invalid payment receipt attachment reference.', requestId });
+      return;
+    }
+    cleanReceiptBucket = 'payment-receipts';
+    cleanReceiptPath = trimmedPath;
+    cleanReceiptMime =
+      typeof receiptMimeType === 'string' && receiptMimeType.trim()
+        ? receiptMimeType.trim().toLowerCase().split(';')[0]
+        : 'image/jpeg';
+    cleanReceiptFileName =
+      typeof receiptFileName === 'string' && receiptFileName.trim()
+        ? sanitizeUploadFileName(receiptFileName)
+        : 'payment-receipt';
+  }
+
+  try {
+    const { data: student, error: findErr } = await supabase
+      .from('students')
+      .select('id, first_name, surname, matric_number, payment_status, activation_status')
+      .eq('id', studentId)
+      .maybeSingle();
+
+    if (findErr) {
+      logError('admin-payment-status', 'FIND_STUDENT_FAILED', findErr, { requestId, studentId });
+      res.status(500).json({ error: 'Failed to look up student record.', requestId });
+      return;
+    }
+
+    if (!student) {
+      res.status(404).json({ error: 'Student record not found.', requestId });
+      return;
+    }
+
+    const { data: updatedStudent, error: updateErr } = await supabase
+      .from('students')
+      .update({
+        payment_status: paymentStatus,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', studentId)
+      .select('*')
+      .single();
+
+    if (updateErr) {
+      logError('admin-payment-status', 'UPDATE_FAILED', updateErr, {
+        requestId,
+        studentId,
+        paymentStatus,
+      });
+      res.status(400).json({ error: updateErr.message || 'Unable to update payment status.', requestId });
+      return;
+    }
+
+    const rawTx =
+      typeof transactionId === 'string' && transactionId.trim()
+        ? transactionId.trim().slice(0, 120)
+        : typeof receiptReference === 'string' && receiptReference.trim()
+          ? receiptReference.trim().slice(0, 120)
+          : null;
+
+    let paymentRecord: Record<string, unknown> | null = null;
+    if ((paymentStatus === 'PAID' || paymentStatus === 'REJECTED') && (rawTx || cleanReceiptPath)) {
+      const today =
+        typeof paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(paymentDate)
+          ? paymentDate
+          : new Date().toISOString().slice(0, 10);
+      const parsedAmount =
+        amountNgn !== undefined && Number.isInteger(Number(amountNgn)) && Number(amountNgn) >= 0
+          ? Number(amountNgn)
+          : 500;
+      const fallbackRef =
+        rawTx || `RECEIPT-IMG-${today.replace(/-/g, '')}`;
+      const decision = paymentStatus === 'PAID' ? 'APPROVED' : 'REJECTED';
+
+      const fullInsert = await supabase
+        .from('payments')
+        .insert({
+          student_id: studentId,
+          amount_ngn: parsedAmount,
+          payment_date: today,
+          receipt_reference: fallbackRef,
+          transaction_id: rawTx,
+          receipt_bucket: cleanReceiptBucket,
+          receipt_path: cleanReceiptPath,
+          receipt_mime_type: cleanReceiptMime,
+          receipt_file_name: cleanReceiptFileName,
+          status: decision,
+          notes: typeof notes === 'string' && notes.trim() ? notes.trim() : null,
+          recorded_by: req.authUser.id,
+        })
+        .select('*')
+        .single();
+
+      if (fullInsert.error && isSchemaUpgradeMissingError(fullInsert.error)) {
+        const baseInsert = await supabase
+          .from('payments')
+          .insert({
+            student_id: studentId,
+            amount_ngn: parsedAmount,
+            payment_date: today,
+            receipt_reference: fallbackRef,
+            status: decision,
+            notes: typeof notes === 'string' && notes.trim() ? notes.trim() : null,
+            recorded_by: req.authUser.id,
+          })
+          .select('*')
+          .single();
+
+        if (baseInsert.data) {
+          paymentRecord = baseInsert.data;
+          if (cleanReceiptPath && cleanReceiptBucket) {
+            await supabase.from('media_items').insert({
+              title: cleanReceiptFileName || 'Payment Receipt',
+              description: rawTx || fallbackRef,
+              category: `payment:${baseInsert.data.id}`,
+              media_type: cleanReceiptMime?.startsWith('image/') ? 'image' : 'poster',
+              storage_bucket: cleanReceiptBucket,
+              storage_path: cleanReceiptPath,
+              mime_type: cleanReceiptMime || 'image/jpeg',
+              uploaded_by: req.authUser.id,
+            });
+          }
+        }
+      } else if (fullInsert.data) {
+        paymentRecord = fullInsert.data;
+      }
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'PAYMENT_STATUS_CHANGED',
+      targetType: 'student',
+      targetId: studentId,
+      outcome: 'SUCCESS',
+      summary: `Changed payment status for ${student.first_name} ${student.surname} (${student.matric_number}) from ${student.payment_status} to ${paymentStatus}.`,
+      details: {
+        matric_number: student.matric_number,
+        previousPaymentStatus: student.payment_status,
+        newPaymentStatus: paymentStatus,
+        transactionId: rawTx,
+        hasReceiptAttachment: Boolean(cleanReceiptPath),
+      },
+    });
+
+    res.json({
+      student: updatedStudent,
+      paymentStatus,
+      payment: paymentRecord,
+      requestId,
+    });
+  } catch (err) {
+    logError('admin-payment-status', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+      studentId,
+    });
+    res.status(500).json({ error: 'Unexpected error updating payment status.', requestId });
+  }
+});
+
+// Record and approve/reject manual class dues payment (transaction ID & receipt image optional)
 router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Response) => {
   const requestId = getRequestId(req);
   const supabase = getSupabaseAdmin();
@@ -876,7 +1101,19 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
   }
 
   const studentId = req.params.id;
-  const { amountNgn, paymentDate, receiptReference, status, notes } = req.body || {};
+  const {
+    amountNgn,
+    paymentDate,
+    receiptReference,
+    transactionId,
+    status,
+    notes,
+    receiptBucket,
+    receiptPath,
+    receiptMimeType,
+    receiptFileName,
+  } = req.body || {};
+
   const parsedAmount = Number(amountNgn);
   const paymentDecision = status === 'REJECTED' ? 'REJECTED' : 'APPROVED';
 
@@ -890,9 +1127,38 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
     return;
   }
 
-  if (typeof receiptReference !== 'string' || !receiptReference.trim()) {
-    res.status(400).json({ error: 'Receipt reference is required.', requestId });
-    return;
+  const cleanTransactionId =
+    typeof transactionId === 'string' && transactionId.trim()
+      ? transactionId.trim().slice(0, 120)
+      : typeof receiptReference === 'string' && receiptReference.trim()
+        ? receiptReference.trim().slice(0, 120)
+        : null;
+
+  let cleanReceiptBucket: string | null = null;
+  let cleanReceiptPath: string | null = null;
+  let cleanReceiptMime: string | null = null;
+  let cleanReceiptFileName: string | null = null;
+
+  if (typeof receiptPath === 'string' && receiptPath.trim()) {
+    const trimmedPath = receiptPath.trim();
+    if (
+      receiptBucket !== 'payment-receipts' ||
+      !isValidStoragePath(trimmedPath) ||
+      !trimmedPath.startsWith('receipts/')
+    ) {
+      res.status(400).json({ error: 'Invalid payment receipt file reference.', requestId });
+      return;
+    }
+    cleanReceiptBucket = 'payment-receipts';
+    cleanReceiptPath = trimmedPath;
+    cleanReceiptMime =
+      typeof receiptMimeType === 'string' && receiptMimeType.trim()
+        ? receiptMimeType.trim().toLowerCase().split(';')[0]
+        : 'image/jpeg';
+    cleanReceiptFileName =
+      typeof receiptFileName === 'string' && receiptFileName.trim()
+        ? sanitizeUploadFileName(receiptFileName)
+        : 'payment-receipt';
   }
 
   try {
@@ -913,28 +1179,96 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
       return;
     }
 
-    const cleanReceipt = receiptReference.trim();
-    const { data: paymentRecord, error: payErr } = await supabase
+    // payments.receipt_reference is NOT NULL in 001_initial_schema.sql, so provide a clean non-null reference if omitted
+    const cleanReceipt =
+      cleanTransactionId ||
+      (cleanReceiptPath
+        ? `RECEIPT-${paymentDate.replace(/-/g, '')}`
+        : `MANUAL-${paymentDate.replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`);
+
+    let paymentRecord: Record<string, unknown> | null = null;
+    let usedCompanionFallback = false;
+
+    const fullInsert = await supabase
       .from('payments')
       .insert({
         student_id: studentId,
         amount_ngn: parsedAmount,
         payment_date: paymentDate,
         receipt_reference: cleanReceipt,
+        transaction_id: cleanTransactionId,
+        receipt_bucket: cleanReceiptBucket,
+        receipt_path: cleanReceiptPath,
+        receipt_mime_type: cleanReceiptMime,
+        receipt_file_name: cleanReceiptFileName,
         status: paymentDecision,
-        notes: typeof notes === 'string' ? notes.trim() : null,
+        notes: typeof notes === 'string' && notes.trim() ? notes.trim() : null,
         recorded_by: req.authUser.id,
       })
       .select('*')
       .single();
 
-    if (payErr) {
-      logError('admin-payments', 'INSERT_PAYMENT_FAILED', payErr, {
+    if (fullInsert.error && isSchemaUpgradeMissingError(fullInsert.error)) {
+      usedCompanionFallback = true;
+      const baseInsert = await supabase
+        .from('payments')
+        .insert({
+          student_id: studentId,
+          amount_ngn: parsedAmount,
+          payment_date: paymentDate,
+          receipt_reference: cleanReceipt,
+          status: paymentDecision,
+          notes: typeof notes === 'string' && notes.trim() ? notes.trim() : null,
+          recorded_by: req.authUser.id,
+        })
+        .select('*')
+        .single();
+
+      if (baseInsert.error || !baseInsert.data) {
+        logError('admin-payments', 'INSERT_BASE_PAYMENT_FAILED', baseInsert.error, {
+          requestId,
+          adminId: req.authUser.id,
+          studentId,
+        });
+        res.status(400).json({ error: baseInsert.error?.message || 'Unable to record payment.', requestId });
+        return;
+      }
+
+      paymentRecord = baseInsert.data;
+
+      if (cleanReceiptPath && cleanReceiptBucket) {
+        const { error: compErr } = await supabase.from('media_items').insert({
+          title: cleanReceiptFileName || 'Payment Receipt',
+          description: cleanTransactionId || cleanReceipt,
+          category: `payment:${baseInsert.data.id}`,
+          media_type: cleanReceiptMime?.startsWith('image/') ? 'image' : 'poster',
+          storage_bucket: cleanReceiptBucket,
+          storage_path: cleanReceiptPath,
+          mime_type: cleanReceiptMime || 'image/jpeg',
+          uploaded_by: req.authUser.id,
+        });
+        if (compErr) {
+          logWarn('admin-payments', 'COMPANION_RECEIPT_INSERT_FAILED', {
+            requestId,
+            paymentId: baseInsert.data.id,
+            error: compErr.message,
+          });
+        }
+      }
+    } else if (fullInsert.error || !fullInsert.data) {
+      logError('admin-payments', 'INSERT_PAYMENT_FAILED', fullInsert.error, {
         requestId,
         adminId: req.authUser.id,
         studentId,
       });
-      res.status(400).json({ error: payErr.message || 'Unable to record payment.', requestId });
+      res.status(400).json({ error: fullInsert.error?.message || 'Unable to record payment.', requestId });
+      return;
+    } else {
+      paymentRecord = fullInsert.data;
+    }
+
+    if (!paymentRecord) {
+      res.status(500).json({ error: 'Payment record could not be confirmed.', requestId });
       return;
     }
 
@@ -954,26 +1288,41 @@ router.post('/students/:id/payments', async (req: AuthenticatedRequest, res: Res
       });
     }
 
+    const receiptSignedUrl = cleanReceiptBucket && cleanReceiptPath
+      ? await createSignedReadUrl(supabase, cleanReceiptBucket, cleanReceiptPath, 3600)
+      : null;
+
     await writeDetailedAuditLog(supabase, {
       req,
       actorId: req.authUser.id,
       action: paymentDecision === 'APPROVED' ? 'PAYMENT_APPROVED' : 'PAYMENT_REJECTED',
       targetType: 'payment',
-      targetId: paymentRecord.id,
+      targetId: String(paymentRecord.id),
       outcome: 'SUCCESS',
-      summary: `${paymentDecision === 'APPROVED' ? 'Approved' : 'Rejected'} ₦${parsedAmount} class dues for ${student.first_name} ${student.surname} (${student.matric_number}), receipt ${cleanReceipt}.`,
+      summary: `${paymentDecision === 'APPROVED' ? 'Approved' : 'Rejected'} ₦${parsedAmount} class dues for ${student.first_name} ${student.surname} (${student.matric_number})${cleanTransactionId ? `, ref ${cleanTransactionId}` : ''}${cleanReceiptPath ? ' with receipt file' : ''}.`,
       details: {
         student_id: studentId,
         matric_number: student.matric_number,
         amount_ngn: parsedAmount,
         payment_date: paymentDate,
         receipt_reference: cleanReceipt,
+        transaction_id: cleanTransactionId,
+        hasReceiptAttachment: Boolean(cleanReceiptPath),
+        usedCompanionFallback,
         decision: paymentDecision,
       },
     });
 
     res.status(201).json({
-      payment: paymentRecord,
+      payment: {
+        ...paymentRecord,
+        transaction_id: cleanTransactionId,
+        receipt_bucket: cleanReceiptBucket,
+        receipt_path: cleanReceiptPath,
+        receipt_mime_type: cleanReceiptMime,
+        receipt_file_name: cleanReceiptFileName,
+        receipt_signed_url: receiptSignedUrl,
+      },
       paymentStatus: nextStudentPaymentStatus,
       requestId,
     });
@@ -996,13 +1345,20 @@ router.get('/payments', async (req: AuthenticatedRequest, res: Response) => {
   }
 
   try {
-    const { data, error } = await supabase
+    let rows: Record<string, unknown>[] = [];
+
+    const fullQuery = await supabase
       .from('payments')
       .select(`
         id,
         amount_ngn,
         payment_date,
         receipt_reference,
+        transaction_id,
+        receipt_bucket,
+        receipt_path,
+        receipt_mime_type,
+        receipt_file_name,
         status,
         notes,
         created_at,
@@ -1011,13 +1367,83 @@ router.get('/payments', async (req: AuthenticatedRequest, res: Response) => {
       .order('created_at', { ascending: false })
       .limit(100);
 
-    if (error) {
-      logError('admin-payments', 'LIST_PAYMENTS_FAILED', error, { requestId });
+    if (fullQuery.error && isSchemaUpgradeMissingError(fullQuery.error)) {
+      const baseQuery = await supabase
+        .from('payments')
+        .select(`
+          id,
+          amount_ngn,
+          payment_date,
+          receipt_reference,
+          status,
+          notes,
+          created_at,
+          students ( id, first_name, surname, matric_number )
+        `)
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (baseQuery.error) {
+        logError('admin-payments', 'LIST_PAYMENTS_FAILED', baseQuery.error, { requestId });
+        res.status(500).json({ error: 'Unable to load payment history.', requestId });
+        return;
+      }
+      rows = (baseQuery.data || []) as Record<string, unknown>[];
+    } else if (fullQuery.error) {
+      logError('admin-payments', 'LIST_PAYMENTS_FAILED', fullQuery.error, { requestId });
       res.status(500).json({ error: 'Unable to load payment history.', requestId });
       return;
+    } else {
+      rows = (fullQuery.data || []) as Record<string, unknown>[];
     }
 
-    res.json({ payments: data || [] });
+    const { data: companionReceipts } = await supabase
+      .from('media_items')
+      .select('category, title, description, storage_bucket, storage_path, mime_type')
+      .like('category', 'payment:%');
+
+    const companionMap = new Map<
+      string,
+      {
+        title: string;
+        description: string | null;
+        storage_bucket: string;
+        storage_path: string;
+        mime_type: string;
+      }
+    >();
+    for (const item of companionReceipts || []) {
+      const id = String(item.category || '').replace(/^payment:/, '');
+      if (id) companionMap.set(id, item);
+    }
+
+    const hydrated = await Promise.all(
+      rows.map(async (row) => {
+        const comp = companionMap.get(String(row.id || ''));
+        const bucket = (row.receipt_bucket as string | null) || comp?.storage_bucket || null;
+        const storagePath = (row.receipt_path as string | null) || comp?.storage_path || null;
+        const mimeType = (row.receipt_mime_type as string | null) || comp?.mime_type || null;
+        const fileName = (row.receipt_file_name as string | null) || comp?.title || null;
+        const txId = (row.transaction_id as string | null) || comp?.description || null;
+
+        const signedUrl =
+          bucket && storagePath && bucket !== 'external-url' && bucket !== 'timetable-record'
+            ? await createSignedReadUrl(supabase, bucket, storagePath, 3600)
+            : null;
+
+        return {
+          ...row,
+          transaction_id: txId,
+          receipt_bucket: bucket,
+          receipt_path: storagePath,
+          receipt_mime_type: mimeType,
+          receipt_file_name: fileName,
+          receipt_signed_url: signedUrl,
+        };
+      }),
+    );
+
+    res.json({ payments: hydrated });
   } catch (err) {
     logError('admin-payments', 'LIST_PAYMENTS_EXCEPTION', err, { requestId });
     res.status(500).json({ error: 'Unexpected error loading payments.', requestId });

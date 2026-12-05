@@ -112,7 +112,12 @@ router.post('/media/upload-url', async (req: AuthenticatedRequest, res: Response
       return;
     }
 
-    const folder = bucket === 'announcement-attachments' ? 'announcements' : 'timetables';
+    const folder =
+      bucket === 'announcement-attachments'
+        ? 'announcements'
+        : bucket === 'payment-receipts'
+          ? 'receipts'
+          : 'timetables';
     const storagePath = buildStorageObjectPath(folder, fileName);
 
     const { data, error } = await supabase.storage
@@ -198,7 +203,12 @@ router.post(
         return;
       }
 
-      const folder = bucket === 'announcement-attachments' ? 'announcements' : 'timetables';
+      const folder =
+        bucket === 'announcement-attachments'
+          ? 'announcements'
+          : bucket === 'payment-receipts'
+            ? 'receipts'
+            : 'timetables';
       const storagePath = buildStorageObjectPath(folder, file.originalname);
       const cleanMime = file.mimetype.trim().toLowerCase().split(';')[0];
 

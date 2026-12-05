@@ -28,6 +28,7 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
   const [sqlContent, setSqlContent] = useState<string>('');
   const [upgradeSqlContent, setUpgradeSqlContent] = useState<string>('');
   const [mediaSqlContent, setMediaSqlContent] = useState<string>('');
+  const [receiptSqlContent, setReceiptSqlContent] = useState<string>('');
   const [showSql, setShowSql] = useState(false);
 
   const [username, setUsername] = useState('');
@@ -48,11 +49,12 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
     setChecking(true);
     setStatusError(null);
     try {
-      const [statusRes, sql001Res, sql003Res, sql004Res] = await Promise.all([
+      const [statusRes, sql001Res, sql003Res, sql004Res, sql005Res] = await Promise.all([
         authFetch('/api/setup/status'),
         authFetch('/api/setup/migration-sql'),
         authFetch('/api/setup/migration-sql?file=003'),
         authFetch('/api/setup/migration-sql?file=004'),
+        authFetch('/api/setup/migration-sql?file=005'),
       ]);
 
       const parsedStatus = await readApiResponse<SetupStatus>(statusRes);
@@ -75,6 +77,11 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
       const parsed004 = await readApiResponse<{ sql?: string }>(sql004Res);
       if (parsed004.ok && parsed004.data?.sql) {
         setMediaSqlContent(parsed004.data.sql);
+      }
+
+      const parsed005 = await readApiResponse<{ sql?: string }>(sql005Res);
+      if (parsed005.ok && parsed005.data?.sql) {
+        setReceiptSqlContent(parsed005.data.sql);
       }
     } catch (err) {
       logClientError('admin-setup', 'LOAD_SETUP_STATUS_FAILED', err, {
@@ -342,6 +349,16 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
                 >
                   <Copy className="h-3.5 w-3.5" />
                   Copy Media &amp; Timetables SQL (004)
+                </button>
+              )}
+              {receiptSqlContent && (
+                <button
+                  type="button"
+                  onClick={() => handleCopySql(receiptSqlContent, 'Payment Receipts SQL (005)')}
+                  className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#0B1F3A] bg-white px-4 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy Payment Receipts SQL (005)
                 </button>
               )}
               <button
