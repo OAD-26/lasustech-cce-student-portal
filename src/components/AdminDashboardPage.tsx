@@ -12,6 +12,7 @@ import {
   LogOut,
   Megaphone,
   Menu,
+  Pencil,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -53,7 +54,73 @@ interface CsvPreviewRow {
 const MATRIC_PATTERN = /^260403010\d{3}$/;
 const RESERVED_ADMIN_MATRIC = '260403010001';
 
-function splitCsvLine(line: string): string[] {
+const CCE_DEPARTMENT_ALIASES = new Set([
+  'civil and construction engineering',
+  'civil and construction eng',
+  'civil and construction',
+  'civil engineering',
+  'department of civil and construction engineering',
+  'dept of civil and construction engineering',
+  'cce',
+  'lasustech cce',
+]);
+
+function canonicalizeClientDepartment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Civil & Construction Engineering';
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (CCE_DEPARTMENT_ALIASES.has(normalized)) {
+    return 'Civil & Construction Engineering';
+  }
+  return trimmed;
+}
+
+function isClientCivilEngineeringDepartment(department: string): boolean {
+  const canonical = canonicalizeClientDepartment(department);
+  const clean = canonical.trim().toLowerCase().replace(/&/g, 'and').replace(/\s+/g, ' ');
+  return clean === 'civil and construction engineering' || clean === 'cce';
+}
+
+function parseClientLevel(raw: string): number {
+  const match = raw.match(/\b(100|200|300|400|500)\b/);
+  return match ? Number(match[1]) : 100;
+}
+
+function detectCsvDelimiter(line: string): string {
+  const candidates = [',', ';', '\t'];
+  let best = ',';
+  let bestCount = 0;
+
+  for (const delim of candidates) {
+    let count = 0;
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === delim && !inQuotes) {
+        count += 1;
+      }
+    }
+    if (count > bestCount) {
+      bestCount = count;
+      best = delim;
+    }
+  }
+  return best;
+}
+
+function splitCsvLine(line: string, delimiter = ','): string[] {
   const fields: string[] = [];
   let current = '';
   let inQuotes = false;
@@ -67,7 +134,7 @@ function splitCsvLine(line: string): string[] {
       } else {
         inQuotes = !inQuotes;
       }
-    } else if (ch === ',' && !inQuotes) {
+    } else if (ch === delimiter && !inQuotes) {
       fields.push(current.trim());
       current = '';
     } else {
@@ -76,6 +143,81 @@ function splitCsvLine(line: string): string[] {
   }
   fields.push(current.trim());
   return fields;
+}
+
+const CSV_HEADER_ALIASES: Record<string, keyof Omit<CsvPreviewRow, 'error'>> = {
+  first_name: 'first_name',
+  firstname: 'first_name',
+  given_name: 'first_name',
+  givenname: 'first_name',
+  forename: 'first_name',
+  first: 'first_name',
+  surname: 'surname',
+  last_name: 'surname',
+  lastname: 'surname',
+  family_name: 'surname',
+  familyname: 'surname',
+  last: 'surname',
+  other_names: 'other_names',
+  other_name: 'other_names',
+  othernames: 'other_names',
+  othername: 'other_names',
+  middle_name: 'other_names',
+  middlename: 'other_names',
+  middle: 'other_names',
+  matric_number: 'matric_number',
+  matric_no: 'matric_number',
+  matricno: 'matric_number',
+  matriculation_number: 'matric_number',
+  matriculation_no: 'matric_number',
+  matric: 'matric_number',
+  department: 'department',
+  dept: 'department',
+  programme: 'department',
+  program: 'department',
+  course: 'department',
+  level: 'level',
+  lvl: 'level',
+  payment_status: 'payment_status',
+  payment: 'payment_status',
+  dues_status: 'payment_status',
+  dues: 'payment_status',
+  status: 'payment_status',
+  paid: 'payment_status',
+};
+
+function normalizeCsvHeaderKey(rawHeader: string): string {
+  const key = rawHeader
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return CSV_HEADER_ALIASES[key] || key;
+}
+
+function validatePreviewRow(
+  row: Omit<CsvPreviewRow, 'error'>,
+  seenMatrics: Set<string>,
+): string | undefined {
+  if (!row.first_name || !row.surname || !row.matric_number) {
+    return 'Missing name or matric number';
+  }
+  if (row.matric_number === RESERVED_ADMIN_MATRIC) {
+    return 'Reserved admin matric number';
+  }
+  if (!MATRIC_PATTERN.test(row.matric_number)) {
+    return 'Must be 12 digits starting with 260403010';
+  }
+  if (!isClientCivilEngineeringDepartment(row.department)) {
+    return `Ineligible dept (${row.department})`;
+  }
+  if (row.level !== 100) {
+    return `Ineligible level (${row.level} — must be 100)`;
+  }
+  if (seenMatrics.has(row.matric_number)) {
+    return 'Duplicate matric in CSV';
+  }
+  return undefined;
 }
 
 function formatAuditMetadata(log: AuditLogRecord): {
@@ -112,49 +254,47 @@ function parseCsvText(raw: string): CsvPreviewRow[] {
 
   if (lines.length === 0) return [];
 
-  const firstParts = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
+  const delimiter = detectCsvDelimiter(lines[0]);
+  const firstParts = splitCsvLine(lines[0], delimiter).map(normalizeCsvHeaderKey);
   const hasHeader =
     firstParts.includes('first_name') ||
     firstParts.includes('matric_number') ||
     firstParts.includes('surname');
 
-  const headerMap = hasHeader
-    ? firstParts
-    : ['first_name', 'surname', 'other_names', 'matric_number', 'department', 'level', 'payment_status'];
   const dataLines = hasHeader ? lines.slice(1) : lines;
   const seenMatrics = new Set<string>();
 
-  const colVal = (cols: string[], key: string, fallbackIdx: number) => {
-    const idx = headerMap.indexOf(key);
-    if (idx !== -1) return (cols[idx] || '').trim();
-    return hasHeader ? '' : (cols[fallbackIdx] || '').trim();
+  const defaultMapForRow = (cols: string[]) => {
+    if (cols.length === 3) {
+      return ['first_name', 'surname', 'matric_number'];
+    }
+    if (cols.length === 4 && /^260403010\d{3}$/.test((cols[2] || '').replace(/[\u2010-\u2015\u2212\s-]+/g, ''))) {
+      return ['first_name', 'surname', 'matric_number', 'payment_status'];
+    }
+    return ['first_name', 'surname', 'other_names', 'matric_number', 'department', 'level', 'payment_status'];
   };
 
   return dataLines.map((line) => {
-    const cols = splitCsvLine(line);
-    const first_name = colVal(cols, 'first_name', 0);
-    const surname = colVal(cols, 'surname', 1);
-    const other_names = colVal(cols, 'other_names', 2);
-    const matric_number = colVal(cols, 'matric_number', 3).replace(/\s+/g, '');
-    const department = colVal(cols, 'department', 4) || 'Civil & Construction Engineering';
-    const level = Number(colVal(cols, 'level', 5) || '100') || 100;
-    const payment_status = (colVal(cols, 'payment_status', 6) || 'UNPAID').toUpperCase();
+    const cols = splitCsvLine(line, delimiter);
+    const activeMap = hasHeader ? firstParts : defaultMapForRow(cols);
 
-    let error: string | undefined;
-    if (!first_name || !surname || !matric_number) {
-      error = 'Missing name or matric number';
-    } else if (matric_number === RESERVED_ADMIN_MATRIC) {
-      error = 'Reserved admin matric number';
-    } else if (!MATRIC_PATTERN.test(matric_number)) {
-      error = 'Must be 12 digits starting with 260403010';
-    } else if (seenMatrics.has(matric_number)) {
-      error = 'Duplicate matric in CSV';
-    }
-    if (matric_number) {
-      seenMatrics.add(matric_number);
-    }
+    const colVal = (key: string) => {
+      const idx = activeMap.indexOf(key);
+      return idx !== -1 ? (cols[idx] || '').trim() : '';
+    };
 
-    return {
+    const first_name = colVal('first_name').replace(/\s+/g, ' ');
+    const surname = colVal('surname').replace(/\s+/g, ' ');
+    const other_names = colVal('other_names').replace(/\s+/g, ' ');
+    const matric_number = colVal('matric_number').replace(/[\u2010-\u2015\u2212\s-]+/g, '');
+    const department = canonicalizeClientDepartment(colVal('department'));
+    const level = parseClientLevel(colVal('level'));
+    const rawPay = colVal('payment_status').toUpperCase();
+    const payment_status = ['PAID', 'APPROVED', 'YES', 'TRUE', '1'].includes(rawPay)
+      ? 'PAID'
+      : 'UNPAID';
+
+    const baseRow: Omit<CsvPreviewRow, 'error'> = {
       first_name,
       surname,
       other_names,
@@ -162,6 +302,15 @@ function parseCsvText(raw: string): CsvPreviewRow[] {
       department,
       level,
       payment_status,
+    };
+
+    const error = validatePreviewRow(baseRow, seenMatrics);
+    if (matric_number) {
+      seenMatrics.add(matric_number);
+    }
+
+    return {
+      ...baseRow,
       error,
     };
   });
@@ -199,6 +348,19 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [csvRows, setCsvRows] = useState<CsvPreviewRow[]>([]);
   const [confirmVerifiedCsvPayments, setConfirmVerifiedCsvPayments] = useState(false);
   const [importingCsv, setImportingCsv] = useState(false);
+  const [csvImportResult, setCsvImportResult] = useState<{
+    importedCount: number;
+    skipped: { matricNumber: string; reason: string }[];
+  } | null>(null);
+
+  // Student record edit drawer/panel state (fix swapped names or dept/level on existing records)
+  const [editingStudent, setEditingStudent] = useState<StudentRecord | null>(null);
+  const [editFirstName, setEditFirstName] = useState('');
+  const [editSurname, setEditSurname] = useState('');
+  const [editOtherNames, setEditOtherNames] = useState('');
+  const [editDepartment, setEditDepartment] = useState('Civil & Construction Engineering');
+  const [editLevel, setEditLevel] = useState('100');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Payment approval modal/panel state
   const [selectedPaymentStudent, setSelectedPaymentStudent] = useState<StudentRecord | null>(null);
@@ -380,6 +542,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const handleCsvFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setCsvImportResult(null);
     const reader = new FileReader();
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : '';
@@ -400,6 +563,23 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     e.target.value = '';
   };
 
+  const handleSwapCsvNames = () => {
+    setCsvRows((prev) => {
+      const seen = new Set<string>();
+      return prev.map((row) => {
+        const swapped: Omit<CsvPreviewRow, 'error'> = {
+          ...row,
+          first_name: row.surname,
+          surname: row.first_name,
+        };
+        const error = validatePreviewRow(swapped, seen);
+        if (swapped.matric_number) seen.add(swapped.matric_number);
+        return { ...swapped, error };
+      });
+    });
+    showToast('Swapped First Name & Surname in CSV preview', 'info');
+  };
+
   const handleConfirmCsvImport = async () => {
     const validRows = csvRows.filter((r) => !r.error);
     if (validRows.length === 0) {
@@ -407,6 +587,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       return;
     }
     setImportingCsv(true);
+    setCsvImportResult(null);
     try {
       const response = await authFetch('/api/admin/students/import-csv', {
         method: 'POST',
@@ -418,16 +599,19 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       });
       const parsed = await readApiResponse<{
         importedCount?: number;
-        skipped?: { matric_number: string; reason: string }[];
+        skipped?: { matricNumber: string; reason: string }[];
       }>(response);
       if (!parsed.ok || !parsed.data) {
         showToast('Import failed', 'error', parsed.error || undefined);
         return;
       }
+      const importedCount = parsed.data.importedCount ?? 0;
+      const skipped = parsed.data.skipped || [];
+      setCsvImportResult({ importedCount, skipped });
       showToast(
         'CSV import complete',
         'success',
-        `Imported ${parsed.data.importedCount ?? 0} student(s). Skipped ${parsed.data.skipped?.length || 0}.`,
+        `Imported ${importedCount} student(s). Skipped ${skipped.length}.`,
       );
       setCsvRows([]);
       setConfirmVerifiedCsvPayments(false);
@@ -441,6 +625,51 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       showToast('Network error during CSV import', 'error', detail);
     } finally {
       setImportingCsv(false);
+    }
+  };
+
+  const handleStartEditStudent = (student: StudentRecord) => {
+    setEditingStudent(student);
+    setEditFirstName(student.first_name);
+    setEditSurname(student.surname);
+    setEditOtherNames(student.other_names || '');
+    setEditDepartment(student.department || 'Civil & Construction Engineering');
+    setEditLevel(String(student.level || 100));
+  };
+
+  const handleSaveEditStudent = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingStudent) return;
+    setSavingEdit(true);
+    try {
+      const response = await authFetch(`/api/admin/students/${editingStudent.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          firstName: editFirstName,
+          surname: editSurname,
+          otherNames: editOtherNames,
+          department: editDepartment,
+          level: Number(editLevel),
+        }),
+      });
+      const parsed = await readApiResponse(response);
+      if (!parsed.ok) {
+        showToast('Could not update student', 'error', parsed.error || undefined);
+        return;
+      }
+      showToast('Student record updated', 'success', `${editingStudent.matric_number} saved.`);
+      setEditingStudent(null);
+      await loadAll();
+    } catch (err) {
+      logClientError('admin-students', 'EDIT_STUDENT_NETWORK_ERROR', err, {
+        endpoint: `/api/admin/students/${editingStudent.id}`,
+        studentId: editingStudent.id,
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error updating student', 'error', detail);
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -1087,15 +1316,25 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
                   {csvRows.length > 0 && (
                     <div className="mt-4 space-y-3">
-                      <p className="text-xs font-semibold text-[#0B1F3A]">
-                        Preview: {csvRows.length} row(s) · {csvRows.filter((r) => !r.error).length} valid
-                      </p>
-                      <div className="max-h-40 overflow-auto rounded-lg border border-slate-200 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-[#0B1F3A]">
+                          Preview: {csvRows.length} row(s) · {csvRows.filter((r) => !r.error).length} valid
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleSwapCsvNames}
+                          className="inline-flex h-7 items-center rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Swap First Name &amp; Surname
+                        </button>
+                      </div>
+                      <div className="max-h-48 overflow-auto rounded-lg border border-slate-200 text-xs">
                         <table className="w-full text-left">
                           <thead className="bg-slate-50 font-semibold text-slate-600">
                             <tr>
                               <th className="px-3 py-2">Matric</th>
-                              <th className="px-3 py-2">Name</th>
+                              <th className="px-3 py-2">First Name</th>
+                              <th className="px-3 py-2">Surname (Verified)</th>
                               <th className="px-3 py-2">Status</th>
                             </tr>
                           </thead>
@@ -1103,11 +1342,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                             {csvRows.map((row, idx) => (
                               <tr key={`${row.matric_number}-${idx}`}>
                                 <td className="px-3 py-1.5 font-mono">{row.matric_number || '—'}</td>
-                                <td className="px-3 py-1.5">
-                                  {row.first_name} {row.surname}
+                                <td className="px-3 py-1.5">{row.first_name || '—'}</td>
+                                <td className="px-3 py-1.5 font-semibold text-[#0B1F3A]">
+                                  {row.surname || '—'}
                                 </td>
                                 <td className={`px-3 py-1.5 ${row.error ? 'text-red-700' : 'text-emerald-700'}`}>
-                                  {row.error || row.payment_status}
+                                  {row.error || `${row.payment_status} · ${row.level}L`}
                                 </td>
                               </tr>
                             ))}
@@ -1147,8 +1387,158 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       </div>
                     </div>
                   )}
+
+                  {csvImportResult && (
+                    <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700">
+                      <p className="font-semibold text-[#0B1F3A]">
+                        Import summary: {csvImportResult.importedCount} imported ·{' '}
+                        {csvImportResult.skipped.length} skipped
+                      </p>
+                      <p className="mt-1 text-slate-600">
+                        Next step: Open <strong>Dues &amp; Activation Codes</strong> to approve dues
+                        (if UNPAID) and generate each student&apos;s single-use{' '}
+                        <code className="font-mono">CCE-XXXX-XXX</code> code before they verify.
+                      </p>
+                      {csvImportResult.skipped.length > 0 && (
+                        <ul className="mt-2 list-disc space-y-0.5 pl-4 text-red-700">
+                          {csvImportResult.skipped.slice(0, 8).map((item, idx) => (
+                            <li key={`${item.matricNumber}-${idx}`}>
+                              <span className="font-mono">{item.matricNumber}</span>: {item.reason}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                 </section>
               </div>
+
+              {editingStudent && (
+                <section className="rounded-xl border border-[#C59B27] bg-[#FBF5E3] p-6">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-semibold text-[#A87E15]">
+                        Edit Registered Student Record
+                      </p>
+                      <h2 className="mt-1 font-display text-lg font-semibold text-[#0B1F3A]">
+                        <span className="font-mono">{editingStudent.matric_number}</span> · Fix
+                        Names, Department, or Level
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingStudent(null)}
+                      aria-label="Close student editor"
+                      className="rounded-lg p-1.5 text-slate-600 hover:bg-white/60"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleSaveEditStudent} className="mt-4 space-y-3.5">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div>
+                        <label htmlFor="edit-fn" className="block text-xs font-semibold text-slate-700">
+                          First Name
+                        </label>
+                        <input
+                          id="edit-fn"
+                          type="text"
+                          required
+                          value={editFirstName}
+                          onChange={(e) => setEditFirstName(e.target.value)}
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="edit-sn" className="block text-xs font-semibold text-slate-700">
+                          Surname (Used for Verification)
+                        </label>
+                        <input
+                          id="edit-sn"
+                          type="text"
+                          required
+                          value={editSurname}
+                          onChange={(e) => setEditSurname(e.target.value)}
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="edit-other" className="block text-xs font-semibold text-slate-700">
+                          Other Names
+                        </label>
+                        <input
+                          id="edit-other"
+                          type="text"
+                          value={editOtherNames}
+                          onChange={(e) => setEditOtherNames(e.target.value)}
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label htmlFor="edit-dept" className="block text-xs font-semibold text-slate-700">
+                          Department
+                        </label>
+                        <input
+                          id="edit-dept"
+                          type="text"
+                          required
+                          value={editDepartment}
+                          onChange={(e) => setEditDepartment(e.target.value)}
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="edit-level" className="block text-xs font-semibold text-slate-700">
+                          Level
+                        </label>
+                        <select
+                          id="edit-level"
+                          value={editLevel}
+                          onChange={(e) => setEditLevel(e.target.value)}
+                          className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                        >
+                          <option value="100">100</option>
+                          <option value="200">200</option>
+                          <option value="300">300</option>
+                          <option value="400">400</option>
+                          <option value="500">500</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="submit"
+                        disabled={savingEdit}
+                        className="inline-flex h-10 items-center rounded-lg bg-[#0B1F3A] px-4 text-sm font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                      >
+                        {savingEdit ? 'Saving...' : 'Save Student Changes'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditFirstName(editSurname);
+                          setEditSurname(editFirstName);
+                        }}
+                        className="inline-flex h-10 items-center rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Swap First Name &amp; Surname
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingStudent(null)}
+                        className="inline-flex h-10 items-center rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                </section>
+              )}
 
               {/* Search, Filter & Registry Table */}
               <section className="rounded-xl border border-slate-200 bg-white">
@@ -1188,62 +1578,87 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                         <tr>
                           <th className="px-5 py-3">Matric Number</th>
-                          <th className="px-5 py-3">Full Name</th>
+                          <th className="px-5 py-3">Surname &amp; First Name</th>
                           <th className="px-5 py-3">Dues Status</th>
                           <th className="px-5 py-3">Account</th>
                           <th className="px-5 py-3 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200">
-                        {filteredStudents.map((s) => (
-                          <tr key={s.id} className="hover:bg-slate-50/70">
-                            <td className="px-5 py-3 font-mono text-xs font-semibold text-[#0B1F3A]">
-                              {s.matric_number}
-                            </td>
-                            <td className="px-5 py-3 text-sm text-slate-800">
-                              {s.first_name} {s.other_names ? `${s.other_names} ` : ''}{s.surname}
-                            </td>
-                            <td
-                              className={`px-5 py-3 text-xs font-semibold ${
-                                s.payment_status === 'PAID'
-                                  ? 'text-emerald-700'
-                                  : s.payment_status === 'REJECTED'
-                                    ? 'text-red-700'
-                                    : 'text-amber-700'
-                              }`}
-                            >
-                              {s.payment_status}
-                            </td>
-                            <td className="px-5 py-3 text-xs text-slate-600">
-                              {s.activation_status}
-                            </td>
-                            <td className="px-5 py-3 text-right">
-                              <div className="inline-flex items-center gap-2">
-                                {s.activation_status !== 'NOT_ACTIVATED' && (
+                        {filteredStudents.map((s) => {
+                          const eligibleDeptLevel =
+                            isClientCivilEngineeringDepartment(s.department || '') && s.level === 100;
+
+                          return (
+                            <tr key={s.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3 font-mono text-xs font-semibold text-[#0B1F3A]">
+                                {s.matric_number}
+                              </td>
+                              <td className="px-5 py-3 text-sm text-slate-800">
+                                <p>
+                                  <span className="font-semibold text-[#0B1F3A]">{s.surname}</span>,{' '}
+                                  {s.first_name}
+                                  {s.other_names ? ` ${s.other_names}` : ''}
+                                </p>
+                                <p
+                                  className={`mt-0.5 text-[11px] ${
+                                    eligibleDeptLevel ? 'text-slate-500' : 'font-semibold text-amber-700'
+                                  }`}
+                                >
+                                  {s.department} · {s.level}L
+                                  {!eligibleDeptLevel ? ' (Ineligible — click Edit)' : ''}
+                                </p>
+                              </td>
+                              <td
+                                className={`px-5 py-3 text-xs font-semibold ${
+                                  s.payment_status === 'PAID'
+                                    ? 'text-emerald-700'
+                                    : s.payment_status === 'REJECTED'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
+                                }`}
+                              >
+                                {s.payment_status}
+                              </td>
+                              <td className="px-5 py-3 text-xs text-slate-600">
+                                {s.activation_status}
+                              </td>
+                              <td className="px-5 py-3 text-right">
+                                <div className="inline-flex flex-wrap items-center justify-end gap-2">
                                   <button
                                     type="button"
-                                    disabled={busyStudentId === s.id}
-                                    onClick={() => handleToggleSuspend(s)}
+                                    onClick={() => handleStartEditStudent(s)}
                                     className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
                                   >
-                                    <Ban className="h-3.5 w-3.5" />
-                                    {s.activation_status === 'SUSPENDED' ? 'Reactivate' : 'Suspend'}
+                                    <Pencil className="h-3.5 w-3.5" />
+                                    Edit
                                   </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedPaymentStudent(s);
-                                    setSection('payments');
-                                  }}
-                                  className="inline-flex h-8 items-center rounded-md bg-[#0B1F3A] px-2.5 text-xs font-semibold text-white hover:bg-[#132E53]"
-                                >
-                                  Manage Dues &amp; Code
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
+                                  {s.activation_status !== 'NOT_ACTIVATED' && (
+                                    <button
+                                      type="button"
+                                      disabled={busyStudentId === s.id}
+                                      onClick={() => handleToggleSuspend(s)}
+                                      className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                    >
+                                      <Ban className="h-3.5 w-3.5" />
+                                      {s.activation_status === 'SUSPENDED' ? 'Reactivate' : 'Suspend'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedPaymentStudent(s);
+                                      setSection('payments');
+                                    }}
+                                    className="inline-flex h-8 items-center rounded-md bg-[#0B1F3A] px-2.5 text-xs font-semibold text-white hover:bg-[#132E53]"
+                                  >
+                                    Manage Dues &amp; Code
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

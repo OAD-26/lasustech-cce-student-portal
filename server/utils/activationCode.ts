@@ -117,11 +117,46 @@ export function buildInternalAdminEmail(username: string): string {
   return `admin-${slug}@${cfg.portalAuthDomain}`;
 }
 
+const CCE_DEPARTMENT_ALIASES = new Set([
+  'civil and construction engineering',
+  'civil and construction eng',
+  'civil and construction',
+  'civil engineering',
+  'department of civil and construction engineering',
+  'dept of civil and construction engineering',
+  'cce',
+  'lasustech cce',
+]);
+
+export function canonicalizeDepartment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Civil & Construction Engineering';
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (CCE_DEPARTMENT_ALIASES.has(normalized)) {
+    return 'Civil & Construction Engineering';
+  }
+  return trimmed;
+}
+
 export function isCivilEngineeringDepartment(department: string): boolean {
-  const clean = department.trim().toLowerCase().replace(/&/g, 'and').replace(/\s+/g, ' ');
-  return (
-    clean === 'civil and construction engineering' ||
-    clean === 'civil & construction engineering' ||
-    clean === 'cce'
-  );
+  const canonical = canonicalizeDepartment(department);
+  const clean = canonical.trim().toLowerCase().replace(/&/g, 'and').replace(/\s+/g, ' ');
+  return clean === 'civil and construction engineering' || clean === 'cce';
+}
+
+export function parseStudentLevel(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return [100, 200, 300, 400, 500].includes(raw) ? raw : 100;
+  }
+  const match = String(raw ?? '').match(/\b(100|200|300|400|500)\b/);
+  if (match) {
+    return Number(match[1]);
+  }
+  return 100;
 }

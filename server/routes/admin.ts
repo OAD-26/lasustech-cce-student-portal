@@ -4,12 +4,14 @@ import { getSupabaseAdmin } from '../config/supabase.ts';
 import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth.ts';
 import {
   ADMIN_MATRIC_NUMBER,
+  canonicalizeDepartment,
   computeExpiryIso,
   generateReadableActivationCode,
   hashActivationCode,
   isCivilEngineeringDepartment,
   isValidStudentMatricNumber,
   normalizeMatricNumber,
+  parseStudentLevel,
 } from '../utils/activationCode.ts';
 import {
   getRequestId,
@@ -533,12 +535,13 @@ router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Respo
   const seenBatchMatrics = new Set<string>();
 
   for (const row of rows) {
-    const firstName = String(row?.first_name || '').trim();
-    const surname = String(row?.surname || '').trim();
-    const otherNames = String(row?.other_names || '').trim() || null;
+    const firstName = String(row?.first_name || '').trim().replace(/\s+/g, ' ');
+    const surname = String(row?.surname || '').trim().replace(/\s+/g, ' ');
+    const otherNames = String(row?.other_names || '').trim().replace(/\s+/g, ' ') || null;
     const matric = normalizeMatricNumber(String(row?.matric_number || ''));
-    const dept = String(row?.department || 'Civil & Construction Engineering').trim();
-    const levelNum = Number(row?.level || 100);
+    const rawDept = String(row?.department || '').trim();
+    const dept = canonicalizeDepartment(rawDept);
+    const levelNum = parseStudentLevel(row?.level);
     const csvPayment = String(row?.payment_status || 'UNPAID').trim().toUpperCase();
 
     if (!firstName || !surname || !matric) {
@@ -556,6 +559,22 @@ router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Respo
       continue;
     }
 
+    if (!isCivilEngineeringDepartment(dept)) {
+      skipped.push({
+        matricNumber: matric,
+        reason: `Ineligible department "${dept}" (must be Civil & Construction Engineering)`,
+      });
+      continue;
+    }
+
+    if (levelNum !== 100) {
+      skipped.push({
+        matricNumber: matric,
+        reason: `Ineligible level "${levelNum}" (only 100 Level is active on this portal)`,
+      });
+      continue;
+    }
+
     if (existingMatrics.has(matric) || seenBatchMatrics.has(matric)) {
       skipped.push({ matricNumber: matric, reason: 'Duplicate matriculation number' });
       continue;
@@ -570,8 +589,8 @@ router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Respo
       surname,
       other_names: otherNames,
       matric_number: matric,
-      department: dept || 'Civil & Construction Engineering',
-      level: [100, 200, 300, 400, 500].includes(levelNum) ? levelNum : 100,
+      department: dept,
+      level: levelNum,
       payment_status: safePaymentStatus,
       activation_status: 'NOT_ACTIVATED',
     });
@@ -683,7 +702,9 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
     if (otherNames !== undefined) {
       updates.other_names = typeof otherNames === 'string' && otherNames.trim() ? otherNames.trim() : null;
     }
-    if (typeof department === 'string' && department.trim()) updates.department = department.trim();
+    if (typeof department === 'string' && department.trim()) {
+      updates.department = canonicalizeDepartment(department);
+    }
     if (level !== undefined && [100, 200, 300, 400, 500].includes(Number(level))) {
       updates.level = Number(level);
     }
