@@ -23,7 +23,8 @@ function buildRateLimitHandler(limiterName: string, message: string) {
 // Strict limiter for authentication, activation, and first-admin bootstrap routes
 export const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  limit: 15,
+  limit: 20,
+  skipSuccessfulRequests: true,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: buildRateLimitHandler(

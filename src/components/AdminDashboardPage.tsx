@@ -1906,6 +1906,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                       {s.activation_status === 'SUSPENDED' ? 'Reactivate' : 'Suspend'}
                                     </button>
                                   )}
+                                  {s.activation_status === 'ACTIVATED' && (
+                                    <button
+                                      type="button"
+                                      disabled={busyStudentId === s.id}
+                                      onClick={() => handleGenerateRecoveryCode(s.id)}
+                                      className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-[#0B1F3A] hover:bg-slate-50"
+                                    >
+                                      <KeyRound className="h-3.5 w-3.5" />
+                                      Recovery Code
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -2253,6 +2264,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                       <KeyRound className="h-3.5 w-3.5" />
                                       Recovery Code
                                     </button>
+                                  ) : s.activation_status === 'SUSPENDED' ? (
+                                    <span className="text-xs font-medium text-red-700">
+                                      Suspended (Reactivate first)
+                                    </span>
                                   ) : s.payment_status !== 'PAID' ? (
                                     <span className="text-xs text-slate-400">
                                       Mark PAID to issue code

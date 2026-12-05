@@ -12,6 +12,7 @@ import {
   isCivilEngineeringDepartment,
   isValidStudentMatricNumber,
   normalizeMatricNumber,
+  normalizePersonName,
   parseStudentLevel,
 } from '../utils/activationCode.ts';
 import {
@@ -139,9 +140,15 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       supabase
         .from('audit_logs')
         .select('id, action, target_id, details, created_at')
-        .in('action', ['STUDENT_VERIFY_IDENTITY_FAILED', 'ACTIVATION_CODE_VERIFICATION_FAILED'])
+        .in('action', [
+          'STUDENT_VERIFY_IDENTITY_FAILED',
+          'ACTIVATION_CODE_VERIFICATION_FAILED',
+          'ACTIVATION_CODE_AUTO_REVOKED',
+          'STUDENT_LOGIN_FAILED',
+          'PASSWORD_RECOVERY_FAILED',
+        ])
         .order('created_at', { ascending: false })
-        .limit(15),
+        .limit(20),
     ]);
 
     const queryErrors = [
@@ -495,12 +502,19 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
     return;
   }
 
-  const cleanOtherNames = typeof otherNames === 'string' && otherNames.trim() ? otherNames.trim() : null;
+  const cleanFirstName = normalizePersonName(firstName);
+  const cleanSurname = normalizePersonName(surname);
+  const cleanOtherNames = typeof otherNames === 'string' ? normalizePersonName(otherNames) || null : null;
   const cleanDept = typeof department === 'string' && department.trim()
-    ? department.trim()
+    ? canonicalizeDepartment(department)
     : 'Civil & Construction Engineering';
   const parsedLevel = Number(level || 100);
   const cleanPayment = paymentStatus === 'PAID' ? 'PAID' : 'UNPAID';
+
+  if (!cleanFirstName || !cleanSurname) {
+    res.status(400).json({ error: 'First name and surname cannot be empty.', requestId });
+    return;
+  }
 
   if (![100, 200, 300, 400, 500].includes(parsedLevel)) {
     res.status(400).json({ error: 'Level must be 100, 200, 300, 400, or 500.', requestId });
@@ -511,8 +525,8 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
     const { data, error } = await supabase
       .from('students')
       .insert({
-        first_name: firstName.trim(),
-        surname: surname.trim(),
+        first_name: cleanFirstName,
+        surname: cleanSurname,
         other_names: cleanOtherNames,
         matric_number: normalizedMatric,
         department: cleanDept,
@@ -629,9 +643,9 @@ router.post('/students/import-csv', async (req: AuthenticatedRequest, res: Respo
   const seenBatchMatrics = new Set<string>();
 
   for (const row of rows) {
-    const firstName = String(row?.first_name || '').trim().replace(/\s+/g, ' ');
-    const surname = String(row?.surname || '').trim().replace(/\s+/g, ' ');
-    const otherNames = String(row?.other_names || '').trim().replace(/\s+/g, ' ') || null;
+    const firstName = normalizePersonName(String(row?.first_name || ''));
+    const surname = normalizePersonName(String(row?.surname || ''));
+    const otherNames = normalizePersonName(String(row?.other_names || '')) || null;
     const matric = normalizeMatricNumber(String(row?.matric_number || ''));
     const rawDept = String(row?.department || '').trim();
     const dept = canonicalizeDepartment(rawDept);
@@ -792,10 +806,19 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
     }
 
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-    if (typeof firstName === 'string' && firstName.trim()) updates.first_name = firstName.trim();
-    if (typeof surname === 'string' && surname.trim()) updates.surname = surname.trim();
+    const profileUpdates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (typeof firstName === 'string' && normalizePersonName(firstName)) {
+      const cleanFirst = normalizePersonName(firstName);
+      updates.first_name = cleanFirst;
+      profileUpdates.first_name = cleanFirst;
+    }
+    if (typeof surname === 'string' && normalizePersonName(surname)) {
+      const cleanLast = normalizePersonName(surname);
+      updates.surname = cleanLast;
+      profileUpdates.surname = cleanLast;
+    }
     if (otherNames !== undefined) {
-      updates.other_names = typeof otherNames === 'string' && otherNames.trim() ? otherNames.trim() : null;
+      updates.other_names = typeof otherNames === 'string' ? normalizePersonName(otherNames) || null : null;
     }
     if (typeof department === 'string' && department.trim()) {
       updates.department = canonicalizeDepartment(department);
@@ -818,18 +841,20 @@ router.patch('/students/:id', async (req: AuthenticatedRequest, res: Response) =
         return;
       }
       updates.activation_status = activationStatus;
-      if (existing.user_id) {
-        const { error: profErr } = await supabase
-          .from('profiles')
-          .update({ is_active: activationStatus === 'ACTIVATED', updated_at: new Date().toISOString() })
-          .eq('id', existing.user_id);
-        if (profErr) {
-          logError('admin-students-patch', 'PROFILE_SYNC_FAILED', profErr, {
-            requestId,
-            studentId,
-            userId: existing.user_id,
-          });
-        }
+      profileUpdates.is_active = activationStatus === 'ACTIVATED';
+    }
+
+    if (existing.user_id && Object.keys(profileUpdates).length > 1) {
+      const { error: profErr } = await supabase
+        .from('profiles')
+        .update(profileUpdates)
+        .eq('id', existing.user_id);
+      if (profErr) {
+        logError('admin-students-patch', 'PROFILE_SYNC_FAILED', profErr, {
+          requestId,
+          studentId,
+          userId: existing.user_id,
+        });
       }
     }
 

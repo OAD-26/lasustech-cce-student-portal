@@ -31,8 +31,18 @@ export function generateReadableActivationCode(): string {
   return `CCE-${randomChars(4)}-${randomChars(3)}`;
 }
 
+function stripInvisibleUnicode(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '');
+}
+
+export function normalizePersonName(raw: string): string {
+  return stripInvisibleUnicode(raw).trim().replace(/\s+/g, ' ');
+}
+
 export function normalizeActivationCode(rawCode: string): string {
-  const cleaned = rawCode
+  const cleaned = stripInvisibleUnicode(rawCode)
     .replace(/[\u2010-\u2015\u2212]/g, '-')
     .trim()
     .toUpperCase()
@@ -68,7 +78,7 @@ export function hashAdminActivationCode(rawCode: string): string {
   const cfg = getEnvConfig();
   return crypto
     .createHmac('sha256', cfg.activationCodePepper)
-    .update(`admin:${rawCode.trim()}`)
+    .update(`admin:${stripInvisibleUnicode(rawCode).trim()}`)
     .digest('hex');
 }
 
@@ -78,7 +88,9 @@ export function computeExpiryIso(days = ACTIVATION_CODE_TTL_DAYS): string {
 }
 
 export function normalizeMatricNumber(raw: string): string {
-  return raw.replace(/[\u2010-\u2015\u2212\s-]+/g, '').trim();
+  return stripInvisibleUnicode(raw)
+    .replace(/[\u2010-\u2015\u2212\s-]+/g, '')
+    .trim();
 }
 
 export function isValidCceMatricNumber(raw: string): boolean {
@@ -91,7 +103,7 @@ export function isValidStudentMatricNumber(raw: string): boolean {
 }
 
 export function normalizeSurname(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  return normalizePersonName(raw).toLowerCase();
 }
 
 /**

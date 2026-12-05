@@ -10,6 +10,10 @@ interface StudentAuthProps {
   onNavigate: (route: PortalRoute) => void;
 }
 
+function cleanMatricInput(raw: string): string {
+  return raw.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u2010-\u2015\u2212\s-]+/g, '');
+}
+
 export function StudentLoginPage({ portalUnavailable = false, onNavigate }: StudentAuthProps) {
   const { signInStudent } = useAuth();
   const { showToast } = useToast();
@@ -22,6 +26,9 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
   const [recoverSurname, setRecoverSurname] = useState('');
   const [recoverCode, setRecoverCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,6 +53,11 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
   const handleRecover = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (newPassword !== confirmNewPassword) {
+      setError('New passwords do not match.');
+      return;
+    }
+
     setLoading(true);
     try {
       const response = await fetch('/api/auth/student/recover', {
@@ -63,11 +75,13 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
         setError(parsed.error || 'Unable to reset password.');
         return;
       }
-      showToast('Password updated', 'success', 'Sign in with your new password.');
+      showToast('Password updated', 'success', 'Sign in now using your matric number and new password.');
       setMode('login');
       setPassword('');
+      setRecoverSurname('');
       setRecoverCode('');
       setNewPassword('');
+      setConfirmNewPassword('');
     } catch (err) {
       logClientError('student-auth', 'PASSWORD_RECOVERY_NETWORK_ERROR', err, {
         endpoint: '/api/auth/student/recover',
@@ -166,7 +180,7 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
                   required
                   pattern="^260403010\d{3}$"
                   value={matricNumber}
-                  onChange={(e) => setMatricNumber(e.target.value.replace(/\s+/g, ''))}
+                  onChange={(e) => setMatricNumber(cleanMatricInput(e.target.value))}
                   placeholder="260403010002"
                   className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
                 />
@@ -213,7 +227,9 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
           {mode === 'verify-activate' && (
             <div className="mt-6">
               <StudentActivationFlow
-                onSuccess={() => {
+                onSuccess={(activatedMatric) => {
+                  setMatricNumber(cleanMatricInput(activatedMatric));
+                  setPassword('');
                   setMode('login');
                   setError(null);
                 }}
@@ -223,62 +239,119 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
 
           {mode === 'recover' && (
             <form onSubmit={handleRecover} className="mt-6 space-y-4">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs leading-relaxed text-slate-600">
+                Enter your 12-digit matriculation number, registered surname (any case), and the
+                single-use <strong className="text-[#0B1F3A]">Recovery Code</strong> (
+                <code className="font-mono">CCE-XXXX-XXX</code>) generated for you by your class
+                administrator.
+              </div>
+
               <div>
-                <label className="block text-xs font-semibold text-slate-700">
+                <label htmlFor="recover-matric" className="block text-xs font-semibold text-slate-700">
                   12-Digit Matriculation Number
                 </label>
                 <input
+                  id="recover-matric"
                   type="text"
                   inputMode="numeric"
                   required
                   pattern="^260403010\d{3}$"
                   value={matricNumber}
-                  onChange={(e) => setMatricNumber(e.target.value.replace(/[\s-]+/g, ''))}
+                  onChange={(e) => setMatricNumber(cleanMatricInput(e.target.value))}
                   placeholder="260403010002"
-                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900"
+                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700">Surname</label>
+                <label htmlFor="recover-surname" className="block text-xs font-semibold text-slate-700">
+                  Surname (uppercase or lowercase accepted)
+                </label>
                 <input
+                  id="recover-surname"
                   type="text"
                   required
                   value={recoverSurname}
                   onChange={(e) => setRecoverSurname(e.target.value)}
                   placeholder="Your registered surname"
-                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900"
+                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700">
+                <label htmlFor="recover-code" className="block text-xs font-semibold text-slate-700">
                   Admin Recovery Code
                 </label>
                 <input
+                  id="recover-code"
                   type="text"
                   required
                   value={recoverCode}
                   onChange={(e) =>
                     setRecoverCode(
-                      e.target.value.replace(/[\u2010-\u2015\u2212]/g, '-').toUpperCase(),
+                      e.target.value.replace(/[\u2010-\u2015\u2212]/g, '-').toUpperCase().trim(),
                     )
                   }
                   placeholder="CCE-XXXX-XXX"
-                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm uppercase text-slate-900"
+                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm uppercase text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700">
-                  New Password (min 8 characters)
+                <label htmlFor="recover-new-pass" className="block text-xs font-semibold text-slate-700">
+                  New Password (minimum 8 characters)
                 </label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Choose a new private password"
-                  className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900"
-                />
+                <div className="relative mt-1.5">
+                  <input
+                    id="recover-new-pass"
+                    type={showNewPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Choose a new private password"
+                    className="h-11 w-full rounded-lg border border-slate-300 pl-3.5 pr-11 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                    className="absolute right-1.5 top-1.5 flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                  >
+                    {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label
+                  htmlFor="recover-confirm-pass"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Confirm New Password
+                </label>
+                <div className="relative mt-1.5">
+                  <input
+                    id="recover-confirm-pass"
+                    type={showConfirmNewPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    placeholder="Re-enter your new password"
+                    className="h-11 w-full rounded-lg border border-slate-300 pl-3.5 pr-11 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmNewPassword((prev) => !prev)}
+                    aria-label={
+                      showConfirmNewPassword ? 'Hide confirm password' : 'Show confirm password'
+                    }
+                    className="absolute right-1.5 top-1.5 flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                  >
+                    {showConfirmNewPassword ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -315,7 +388,7 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
   );
 }
 
-function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
+function StudentActivationFlow({ onSuccess }: { onSuccess: (activatedMatric: string) => void }) {
   const { showToast } = useToast();
   const [step, setStep] = useState<'identity' | 'code' | 'password'>('identity');
   const [matricNumber, setMatricNumber] = useState('');
@@ -325,6 +398,8 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showActPassword, setShowActPassword] = useState(false);
+  const [showActConfirmPassword, setShowActConfirmPassword] = useState(false);
   const [recoveryEmail, setRecoveryEmail] = useState('');
 
   const [loading, setLoading] = useState(false);
@@ -420,7 +495,7 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
         'success',
         'Sign in with your matriculation number and password.',
       );
-      onSuccess();
+      onSuccess(matricNumber);
     } catch (err) {
       logClientError('student-activate', 'COMPLETE_ACTIVATION_NETWORK_ERROR', err, {
         endpoint: '/api/auth/student/activate/complete',
@@ -471,7 +546,7 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
               required
               pattern="^260403010\d{3}$"
               value={matricNumber}
-              onChange={(e) => setMatricNumber(e.target.value.replace(/\s+/g, ''))}
+              onChange={(e) => setMatricNumber(cleanMatricInput(e.target.value))}
               placeholder="260403010002"
               className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 font-mono text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
             />
@@ -561,16 +636,26 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
             <label htmlFor="act-pass" className="block text-xs font-semibold text-slate-700">
               Create Private Password (minimum 8 characters)
             </label>
-            <input
-              id="act-pass"
-              type="password"
-              required
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Choose a strong private password"
-              className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900"
-            />
+            <div className="relative mt-1.5">
+              <input
+                id="act-pass"
+                type={showActPassword ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Choose a strong private password"
+                className="h-11 w-full rounded-lg border border-slate-300 pl-3.5 pr-11 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowActPassword((prev) => !prev)}
+                aria-label={showActPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-1.5 top-1.5 flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+              >
+                {showActPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
           </div>
 
           <div>
@@ -580,16 +665,30 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: () => void }) {
             >
               Confirm Password
             </label>
-            <input
-              id="act-pass-confirm"
-              type="password"
-              required
-              minLength={8}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Re-enter your password"
-              className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3.5 text-sm text-slate-900"
-            />
+            <div className="relative mt-1.5">
+              <input
+                id="act-pass-confirm"
+                type={showActConfirmPassword ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter your password"
+                className="h-11 w-full rounded-lg border border-slate-300 pl-3.5 pr-11 text-sm text-slate-900 focus:border-[#0B1F3A] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowActConfirmPassword((prev) => !prev)}
+                aria-label={showActConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                className="absolute right-1.5 top-1.5 flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+              >
+                {showActConfirmPassword ? (
+                  <EyeOff className="h-4 w-4" />
+                ) : (
+                  <Eye className="h-4 w-4" />
+                )}
+              </button>
+            </div>
           </div>
 
           <div>
