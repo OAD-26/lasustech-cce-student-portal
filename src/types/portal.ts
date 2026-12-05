@@ -80,6 +80,13 @@ export interface StudentRecord {
     expires_at: string;
     created_at: string;
   } | null;
+  readinessStatus?:
+    | 'READY_TO_VERIFY'
+    | 'NEEDS_CODE'
+    | 'UNPAID'
+    | 'INELIGIBLE'
+    | 'ACTIVATED'
+    | 'SUSPENDED';
 }
 
 export interface GeneratedCodePayload {
@@ -141,8 +148,25 @@ export interface AuditLogRecord {
   created_at: string;
 }
 
+export interface StudentReadinessSummary {
+  readyToVerify: number;
+  paidNeedsCode: number;
+  unpaidOrPending: number;
+  ineligibleDeptOrLevel: number;
+  alreadyActivated: number;
+  suspended: number;
+}
+
 export interface AdminOverview {
   stats: AdminStats;
+  readiness?: StudentReadinessSummary;
+  recentVerificationFailures?: {
+    id: string;
+    action: string;
+    target_id: string | null;
+    details: Record<string, unknown>;
+    created_at: string;
+  }[];
   settings: PortalSettingsRecord | null;
   auditLogs: AuditLogRecord[];
   codePepperConfigured?: boolean;

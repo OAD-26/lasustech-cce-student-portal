@@ -138,7 +138,10 @@ export function canonicalizeDepartment(raw: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (CCE_DEPARTMENT_ALIASES.has(normalized)) {
+  if (
+    CCE_DEPARTMENT_ALIASES.has(normalized) ||
+    (normalized.includes('civil') && normalized.includes('construction'))
+  ) {
     return 'Civil & Construction Engineering';
   }
   return trimmed;

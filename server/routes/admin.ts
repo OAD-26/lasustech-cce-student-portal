@@ -101,6 +101,9 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       announcementsRes,
       settingsRes,
       auditLogsRes,
+      allStudentsRes,
+      activeCodesRes,
+      verifyFailuresRes,
     ] = await Promise.all([
       supabase.from('students').select('id', { count: 'exact', head: true }),
       supabase.from('students').select('id', { count: 'exact', head: true }).eq('activation_status', 'ACTIVATED'),
@@ -114,6 +117,21 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
         .select('id, actor_id, action, target_type, target_id, details, ip_address, created_at')
         .order('created_at', { ascending: false })
         .limit(50),
+      supabase
+        .from('students')
+        .select('id, department, level, payment_status, activation_status'),
+      supabase
+        .from('activation_codes')
+        .select('student_id, expires_at')
+        .eq('code_type', 'ACTIVATION')
+        .is('used_at', null)
+        .is('revoked_at', null),
+      supabase
+        .from('audit_logs')
+        .select('id, action, target_id, details, created_at')
+        .in('action', ['STUDENT_VERIFY_IDENTITY_FAILED', 'ACTIVATION_CODE_VERIFICATION_FAILED'])
+        .order('created_at', { ascending: false })
+        .limit(15),
     ]);
 
     const queryErrors = [
@@ -125,6 +143,9 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       announcementsRes.error,
       settingsRes.error,
       auditLogsRes.error,
+      allStudentsRes.error,
+      activeCodesRes.error,
+      verifyFailuresRes.error,
     ].filter(Boolean);
 
     if (queryErrors.length > 0) {
@@ -133,6 +154,39 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
         adminId: req.authUser?.id || null,
         errors: queryErrors,
       });
+    }
+
+    const nowMs = Date.now();
+    const activeCodeStudents = new Set<string>();
+    for (const c of activeCodesRes.data || []) {
+      if (new Date(c.expires_at).getTime() > nowMs) {
+        activeCodeStudents.add(c.student_id);
+      }
+    }
+
+    const readiness = {
+      readyToVerify: 0,
+      paidNeedsCode: 0,
+      unpaidOrPending: 0,
+      ineligibleDeptOrLevel: 0,
+      alreadyActivated: 0,
+      suspended: 0,
+    };
+
+    for (const s of allStudentsRes.data || []) {
+      if (s.activation_status === 'ACTIVATED') {
+        readiness.alreadyActivated += 1;
+      } else if (s.activation_status === 'SUSPENDED') {
+        readiness.suspended += 1;
+      } else if (!isCivilEngineeringDepartment(s.department || '') || s.level !== 100) {
+        readiness.ineligibleDeptOrLevel += 1;
+      } else if (s.payment_status !== 'PAID') {
+        readiness.unpaidOrPending += 1;
+      } else if (activeCodeStudents.has(s.id)) {
+        readiness.readyToVerify += 1;
+      } else {
+        readiness.paidNeedsCode += 1;
+      }
     }
 
     res.json({
@@ -144,6 +198,8 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
         uploadedMaterials: materialsRes.count || 0,
         totalAnnouncements: announcementsRes.count || 0,
       },
+      readiness,
+      recentVerificationFailures: verifyFailuresRes.data || [],
       settings: settingsRes.data || null,
       auditLogs: auditLogsRes.data || [],
       codePepperConfigured: getEnvConfig().codePepperConfigured,
@@ -333,10 +389,35 @@ router.get('/students', async (req: AuthenticatedRequest, res: Response) => {
           s.matric_number.toLowerCase().includes(search)
         );
       })
-      .map((s) => ({
-        ...s,
-        activationCodeStatus: activeActivationByStudent.get(s.id) || null,
-      }));
+      .map((s) => {
+        const codeInfo = activeActivationByStudent.get(s.id) || null;
+        let readinessStatus:
+          | 'READY_TO_VERIFY'
+          | 'NEEDS_CODE'
+          | 'UNPAID'
+          | 'INELIGIBLE'
+          | 'ACTIVATED'
+          | 'SUSPENDED';
+        if (s.activation_status === 'ACTIVATED') {
+          readinessStatus = 'ACTIVATED';
+        } else if (s.activation_status === 'SUSPENDED') {
+          readinessStatus = 'SUSPENDED';
+        } else if (!isCivilEngineeringDepartment(s.department || '') || s.level !== 100) {
+          readinessStatus = 'INELIGIBLE';
+        } else if (s.payment_status !== 'PAID') {
+          readinessStatus = 'UNPAID';
+        } else if (codeInfo?.status === 'ACTIVE') {
+          readinessStatus = 'READY_TO_VERIFY';
+        } else {
+          readinessStatus = 'NEEDS_CODE';
+        }
+
+        return {
+          ...s,
+          activationCodeStatus: codeInfo,
+          readinessStatus,
+        };
+      });
 
     res.json({ students: filtered });
   } catch (err) {

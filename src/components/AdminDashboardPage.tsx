@@ -75,7 +75,10 @@ function canonicalizeClientDepartment(raw: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (CCE_DEPARTMENT_ALIASES.has(normalized)) {
+  if (
+    CCE_DEPARTMENT_ALIASES.has(normalized) ||
+    (normalized.includes('civil') && normalized.includes('construction'))
+  ) {
     return 'Civil & Construction Engineering';
   }
   return trimmed;
@@ -336,7 +339,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
   // Student filters & add form
   const [searchQuery, setSearchQuery] = useState('');
-  const [paymentFilter, setPaymentFilter] = useState<'ALL' | 'PAID' | 'UNPAID' | 'REJECTED'>('ALL');
+  const [paymentFilter, setPaymentFilter] = useState<
+    'ALL' | 'READY_TO_VERIFY' | 'NEEDS_CODE' | 'UNPAID' | 'PAID' | 'INELIGIBLE'
+  >('ALL');
   const [newFirstName, setNewFirstName] = useState('');
   const [newSurname, setNewSurname] = useState('');
   const [newOtherNames, setNewOtherNames] = useState('');
@@ -438,7 +443,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return students.filter((s) => {
-      if (paymentFilter !== 'ALL' && s.payment_status !== paymentFilter) return false;
+      if (paymentFilter === 'PAID' && s.payment_status !== 'PAID') return false;
+      if (paymentFilter === 'UNPAID' && s.payment_status !== 'UNPAID') return false;
+      if (paymentFilter === 'READY_TO_VERIFY' && s.readinessStatus !== 'READY_TO_VERIFY') return false;
+      if (paymentFilter === 'NEEDS_CODE' && s.readinessStatus !== 'NEEDS_CODE') return false;
+      if (paymentFilter === 'INELIGIBLE' && s.readinessStatus !== 'INELIGIBLE') return false;
       if (!q) return true;
       return (
         s.first_name.toLowerCase().includes(q) ||
@@ -1192,6 +1201,91 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
           {section === 'students' && (
             <div className="space-y-6">
+              {overview?.readiness && (
+                <section className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <h2 className="font-display text-sm font-semibold text-[#0B1F3A]">
+                        Student Verification Readiness Breakdown
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-600">
+                        Students can pass Step 1 verification only when they are 100L CCE, Dues
+                        PAID, Not Activated, and have an active{' '}
+                        <code className="font-mono">CCE-XXXX-XXX</code> code issued.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+                    {[
+                      {
+                        label: 'Ready to Verify',
+                        value: overview.readiness.readyToVerify,
+                        tone: 'text-emerald-700',
+                        filter: 'READY_TO_VERIFY' as const,
+                      },
+                      {
+                        label: 'Paid · Needs Code',
+                        value: overview.readiness.paidNeedsCode,
+                        tone: 'text-amber-700',
+                        filter: 'NEEDS_CODE' as const,
+                      },
+                      {
+                        label: 'Dues Unpaid',
+                        value: overview.readiness.unpaidOrPending,
+                        tone: 'text-slate-700',
+                        filter: 'UNPAID' as const,
+                      },
+                      {
+                        label: 'Ineligible Dept/Level',
+                        value: overview.readiness.ineligibleDeptOrLevel,
+                        tone: 'text-red-700',
+                        filter: 'INELIGIBLE' as const,
+                      },
+                      {
+                        label: 'Already Activated',
+                        value: overview.readiness.alreadyActivated,
+                        tone: 'text-[#0B1F3A]',
+                        filter: 'ALL' as const,
+                      },
+                    ].map((card) => (
+                      <button
+                        key={card.label}
+                        type="button"
+                        onClick={() => setPaymentFilter(card.filter)}
+                        className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-left transition-colors hover:border-[#0B1F3A]/40 hover:bg-white"
+                      >
+                        <p className="text-[11px] font-medium text-slate-500">{card.label}</p>
+                        <p className={`mt-1 font-display text-xl font-bold tabular-nums ${card.tone}`}>
+                          {card.value}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+
+                  {overview.recentVerificationFailures &&
+                    overview.recentVerificationFailures.length > 0 && (
+                      <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50/70 p-3.5">
+                        <p className="text-xs font-semibold text-amber-950">
+                          Latest Failed Student Verification Attempts (Why Verification Rejected):
+                        </p>
+                        <ul className="mt-2 space-y-1 text-xs text-amber-900">
+                          {overview.recentVerificationFailures.slice(0, 6).map((fail) => {
+                            const matric = String(fail.details?.matricNumber || 'Unknown');
+                            const reason = String(fail.details?.reason || fail.action);
+                            const summary = String(fail.details?.summary || reason);
+                            return (
+                              <li key={fail.id} className="flex flex-wrap items-baseline gap-x-2">
+                                <span className="font-mono font-semibold">{matric}</span>
+                                <span>— {summary}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                </section>
+              )}
+
               {/* Individual Add + CSV Import */}
               <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
                 <section className="rounded-xl border border-slate-200 bg-white p-6">
@@ -1550,19 +1644,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     placeholder="Search by name or matriculation number..."
                     className="h-10 w-full max-w-sm rounded-lg border border-slate-300 px-3.5 text-sm focus:border-[#0B1F3A] focus:outline-none"
                   />
-                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                    {(['ALL', 'PAID', 'UNPAID', 'REJECTED'] as const).map((status) => (
+                  <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+                    {(
+                      [
+                        { id: 'ALL', label: 'ALL' },
+                        { id: 'READY_TO_VERIFY', label: 'READY' },
+                        { id: 'NEEDS_CODE', label: 'NEEDS CODE' },
+                        { id: 'UNPAID', label: 'UNPAID' },
+                        { id: 'PAID', label: 'PAID' },
+                        { id: 'INELIGIBLE', label: 'INELIGIBLE' },
+                      ] as const
+                    ).map((item) => (
                       <button
-                        key={status}
+                        key={item.id}
                         type="button"
-                        onClick={() => setPaymentFilter(status)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                          paymentFilter === status
+                        onClick={() => setPaymentFilter(item.id)}
+                        className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                          paymentFilter === item.id
                             ? 'bg-white text-[#0B1F3A] shadow-sm'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
-                        {status}
+                        {item.label}
                       </button>
                     ))}
                   </div>
@@ -1580,7 +1683,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           <th className="px-5 py-3">Matric Number</th>
                           <th className="px-5 py-3">Surname &amp; First Name</th>
                           <th className="px-5 py-3">Dues Status</th>
-                          <th className="px-5 py-3">Account</th>
+                          <th className="px-5 py-3">Verification Readiness</th>
                           <th className="px-5 py-3 text-right">Actions</th>
                         </tr>
                       </thead>
@@ -1588,6 +1691,26 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         {filteredStudents.map((s) => {
                           const eligibleDeptLevel =
                             isClientCivilEngineeringDepartment(s.department || '') && s.level === 100;
+                          const readinessLabel =
+                            s.readinessStatus === 'READY_TO_VERIFY'
+                              ? 'Ready (Code Issued)'
+                              : s.readinessStatus === 'NEEDS_CODE'
+                                ? 'Needs Activation Code'
+                                : s.readinessStatus === 'UNPAID'
+                                  ? 'Dues Unpaid'
+                                  : s.readinessStatus === 'INELIGIBLE'
+                                    ? 'Ineligible Dept/Level'
+                                    : s.readinessStatus === 'SUSPENDED'
+                                      ? 'Suspended'
+                                      : s.activation_status === 'ACTIVATED'
+                                        ? 'Activated'
+                                        : s.activation_status;
+                          const readinessClass =
+                            s.readinessStatus === 'READY_TO_VERIFY' || s.activation_status === 'ACTIVATED'
+                              ? 'text-emerald-700 font-semibold'
+                              : s.readinessStatus === 'INELIGIBLE' || s.readinessStatus === 'SUSPENDED'
+                                ? 'text-red-700 font-semibold'
+                                : 'text-amber-700 font-semibold';
 
                           return (
                             <tr key={s.id} className="hover:bg-slate-50/70">
@@ -1620,8 +1743,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                               >
                                 {s.payment_status}
                               </td>
-                              <td className="px-5 py-3 text-xs text-slate-600">
-                                {s.activation_status}
+                              <td className={`px-5 py-3 text-xs ${readinessClass}`}>
+                                {readinessLabel}
                               </td>
                               <td className="px-5 py-3 text-right">
                                 <div className="inline-flex flex-wrap items-center justify-end gap-2">
