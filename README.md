@@ -6,12 +6,12 @@
 
 ---
 
-## 1. What Is Included in Phase 1
+## 1. Portal Features
 
-- **Public Departmental Homepage**: Responsive mobile-first landing page with department overview, latest public announcements, support desk details, and links to student activation, student login, and administrator sign-in.
-- **Database Schema & Security Rules**: Complete PostgreSQL schema (`supabase/migrations/001_initial_schema.sql`) with Row Level Security (RLS) enabled on every table.
-- **Live Supabase Setup Checker**: Built-in **Setup Checklist** screen inside the web app that verifies your environment secrets, checks whether database tables exist, and lets you copy the SQL migration script.
-- **Secure Administrator Authentication**: Rate-limited backend sign-in powered by Supabase Auth, server-verified sessions, first-administrator one-time bootstrap, and a protected Administrator Console displaying live statistics and audit logs.
+- **Public Departmental Homepage**: Responsive mobile-first landing page with department overview, latest public announcements (image/video), public timetables/notices, public media gallery highlights, support desk details, and links to student activation, student login, and administrator sign-in.
+- **Database Schema & Security Rules**: Complete PostgreSQL schema (`supabase/migrations/001`–`006`) with Row Level Security (RLS) enabled on every table and private Supabase Storage buckets.
+- **Live Supabase Setup Checker**: Built-in **Environment & Setup** screen inside the Admin Console that verifies environment secrets, checks database schema readiness, and lets you copy SQL migrations.
+- **Complete Student & Admin Workflows**: CSV bulk student import, manual dues/receipt tracking, hashed single-use `CCE-XXXX-XXX` activation codes, announcements, lecture/practical/university timetables, editable COET/CCE courses with protected PDFs & past questions, and a Departmental Media Centre.
 
 ---
 
@@ -46,9 +46,9 @@ See `.env.example` for the exact variable names.
 ## 4. How to Create Database Tables
 
 1. Open your Supabase Dashboard → **SQL Editor** → **New Query**.
-2. Open the file `supabase/migrations/001_initial_schema.sql` (or click **Copy SQL Migration** inside the app's **Setup Checklist** page). *(If you already ran `001` earlier, also run `002_activation_code_enhancements.sql` and `003_matric_and_admin_auth.sql`.)*
+2. Open the files inside `supabase/migrations/` in numeric order (`001_initial_schema.sql` through `006_courses_and_media_center.sql`, or copy them from **Environment & Setup** inside the Admin Console).
 3. Paste the SQL into the Supabase editor and click **Run**.
-4. Return to the portal's **Setup Checklist** page and click **Test Connection** to verify that all tables are ready.
+4. Return to the portal's **Environment & Setup** page and click **Test Connection** to verify that all tables are ready.
 
 ---
 
@@ -94,10 +94,9 @@ See `.env.example` for the exact variable names.
 
 ---
 
-## 8. Development Roadmap
+## 8. Feature Summary
 
-- **Phase 1 (Complete):** Project setup, responsive homepage, Supabase connection, PostgreSQL schema + RLS, and secure administrator authentication.
-- **Phase 2:** Student CSV import with preview & duplicate detection, manual class dues approval (₦500 default), hashed single-use activation codes, student activation & login, and admin-assisted password recovery.
-- **Phase 3:** Student personalized dashboard, internal announcements with read receipts, and lecture/practical timetables.
-- **Phase 4:** Protected course materials library (CEE 101, PHY 107, COS 101, MTH 101), past questions, and departmental media centre with signed storage URLs.
-- **Phase 5:** End-to-end security verification, mobile polish, and deployment readiness.
+- **Core Security & Auth:** Responsive homepage, Supabase connection, PostgreSQL schema + RLS, and rate-limited administrator & student authentication.
+- **Student Registry & Payments:** CSV import with preview & duplicate detection, class dues status toggles, optional receipt/transaction tracking, hashed single-use activation codes, and admin-assisted password recovery.
+- **Academic Hub:** Personalized Student Dashboard, public & student-only announcements (image/video), lecture/practical/university timetables & lecturer notices.
+- **Course Materials & Media Centre:** Editable 100-level COET/CCE courses (`CEE 101`, `MTH 101/103`, `PHY 101/103/107`, `CHM 107`, `COS 101/107`, `GET 101`, `GST 111`, `YOR 101`), protected PDFs & past questions, and private/public Departmental Media Centre.

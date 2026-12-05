@@ -4,7 +4,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 export type AllowedMediaBucket =
   | 'announcement-attachments'
   | 'student-media'
-  | 'payment-receipts';
+  | 'payment-receipts'
+  | 'course-materials'
+  | 'past-questions';
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -24,15 +26,25 @@ export const ALLOWED_DOCUMENT_MIME_TYPES = new Set([
   'application/pdf',
 ]);
 
+export const ALLOWED_COURSE_DOC_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
 export const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
-export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_DOCUMENT_BYTES = 25 * 1024 * 1024; // 25 MB
 
 export function isAllowedBucket(bucket: unknown): bucket is AllowedMediaBucket {
   return (
     bucket === 'announcement-attachments' ||
     bucket === 'student-media' ||
-    bucket === 'payment-receipts'
+    bucket === 'payment-receipts' ||
+    bucket === 'course-materials' ||
+    bucket === 'past-questions'
   );
 }
 
@@ -44,10 +56,16 @@ export function classifyMimeType(
   if (ALLOWED_IMAGE_MIME_TYPES.has(cleanMime)) {
     return { valid: true, kind: 'image', maxBytes: MAX_IMAGE_BYTES };
   }
-  if (bucket !== 'payment-receipts' && ALLOWED_VIDEO_MIME_TYPES.has(cleanMime)) {
+  if (
+    (bucket === 'announcement-attachments' || bucket === 'student-media') &&
+    ALLOWED_VIDEO_MIME_TYPES.has(cleanMime)
+  ) {
     return { valid: true, kind: 'video', maxBytes: MAX_VIDEO_BYTES };
   }
   if ((bucket === 'student-media' || bucket === 'payment-receipts') && ALLOWED_DOCUMENT_MIME_TYPES.has(cleanMime)) {
+    return { valid: true, kind: 'document', maxBytes: MAX_DOCUMENT_BYTES };
+  }
+  if ((bucket === 'course-materials' || bucket === 'past-questions') && ALLOWED_COURSE_DOC_MIME_TYPES.has(cleanMime)) {
     return { valid: true, kind: 'document', maxBytes: MAX_DOCUMENT_BYTES };
   }
   return {
@@ -59,7 +77,9 @@ export function classifyMimeType(
         ? 'Announcements support JPG, PNG, WebP, GIF images and MP4, WebM, MOV videos.'
         : bucket === 'payment-receipts'
           ? 'Payment receipts support JPG, PNG, WebP, GIF images and PDF files.'
-          : 'Timetables and notices support JPG, PNG, WebP, GIF images, PDFs, and MP4/WebM/MOV videos.',
+          : bucket === 'course-materials' || bucket === 'past-questions'
+            ? 'Course materials & past questions support PDF, DOC/DOCX, PPT/PPTX slides, and JPG/PNG/WebP/GIF images.'
+            : 'Departmental media and timetables support JPG, PNG, WebP, GIF images, PDFs, and MP4/WebM/MOV videos.',
   };
 }
 
@@ -72,10 +92,15 @@ export function sanitizeUploadFileName(fileName: string): string {
   return cleaned || 'attachment';
 }
 
-export function buildStorageObjectPath(
-  folder: 'announcements' | 'timetables' | 'receipts',
-  fileName: string,
-): string {
+export type StorageFolder =
+  | 'announcements'
+  | 'timetables'
+  | 'receipts'
+  | 'materials'
+  | 'past-questions'
+  | 'media-center';
+
+export function buildStorageObjectPath(folder: StorageFolder, fileName: string): string {
   const safeName = sanitizeUploadFileName(fileName);
   const stamp = Date.now();
   const nonce = crypto.randomBytes(6).toString('hex');
@@ -85,7 +110,9 @@ export function buildStorageObjectPath(
 export function isValidStoragePath(storagePath: string): boolean {
   if (!storagePath || storagePath.length > 300) return false;
   if (storagePath.includes('..') || storagePath.startsWith('/')) return false;
-  return /^(announcements|timetables|receipts)\/[A-Za-z0-9._-]+$/.test(storagePath);
+  return /^(announcements|timetables|receipts|materials|past-questions|media-center)\/[A-Za-z0-9._-]+$/.test(
+    storagePath,
+  );
 }
 
 export function sanitizeExternalHttpUrl(rawUrl: unknown): string | null {

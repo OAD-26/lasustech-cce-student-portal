@@ -3,6 +3,7 @@ import { getEnvStatus } from '../config/env.ts';
 import { getSupabaseAdmin } from '../config/supabase.ts';
 import {
   fetchAnnouncementsWithMedia,
+  fetchDepartmentalMediaItems,
   fetchTimetableNotices,
 } from '../utils/contentStore.ts';
 import { getRequestId, logError, logWarn } from '../utils/logger.ts';
@@ -26,6 +27,7 @@ router.get('/overview', async (req: Request, res: Response) => {
       settings: null,
       announcements: [],
       timetables: [],
+      publicMedia: [],
     });
     return;
   }
@@ -48,11 +50,12 @@ router.get('/overview', async (req: Request, res: Response) => {
         settings: null,
         announcements: [],
         timetables: [],
+        publicMedia: [],
       });
       return;
     }
 
-    const [annResult, ttResult] = await Promise.all([
+    const [annResult, ttResult, mediaResult] = await Promise.all([
       fetchAnnouncementsWithMedia(supabase, {
         publicOnly: true,
         onlyPublished: true,
@@ -61,6 +64,10 @@ router.get('/overview', async (req: Request, res: Response) => {
       fetchTimetableNotices(supabase, {
         publicOnly: true,
         limit: 30,
+      }),
+      fetchDepartmentalMediaItems(supabase, {
+        publicOnly: true,
+        limit: 12,
       }),
     ]);
 
@@ -75,6 +82,7 @@ router.get('/overview', async (req: Request, res: Response) => {
         settings: settings || null,
         announcements: [],
         timetables: [],
+        publicMedia: [],
       });
       return;
     }
@@ -86,12 +94,20 @@ router.get('/overview', async (req: Request, res: Response) => {
       });
     }
 
+    if (mediaResult.error) {
+      logWarn('public-overview', 'MEDIA_CENTER_QUERY_FAILED', {
+        requestId,
+        error: mediaResult.error.message,
+      });
+    }
+
     res.json({
       connected: true,
       schemaReady: true,
       settings: settings || null,
       announcements: annResult.items,
       timetables: ttResult.items,
+      publicMedia: mediaResult.items || [],
     });
   } catch (err) {
     logError('public-overview', 'UNEXPECTED_EXCEPTION', err, { requestId });
@@ -101,6 +117,7 @@ router.get('/overview', async (req: Request, res: Response) => {
       settings: null,
       announcements: [],
       timetables: [],
+      publicMedia: [],
       requestId,
     });
   }

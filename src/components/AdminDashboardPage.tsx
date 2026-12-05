@@ -38,6 +38,8 @@ import type {
 } from '../types/portal.ts';
 import { logClientError, readApiResponse } from '../utils/api.ts';
 import { AdminAnnouncementsPanel } from './AdminAnnouncementsPanel.tsx';
+import { AdminCoursesMaterialsPanel } from './AdminCoursesMaterialsPanel.tsx';
+import { AdminMediaCenterPanel } from './AdminMediaCenterPanel.tsx';
 import { AdminTimetablesPanel } from './AdminTimetablesPanel.tsx';
 import { isSafeHttpUrl, uploadPortalMediaFile } from './MediaPreview.tsx';
 
@@ -51,6 +53,8 @@ type AdminSection =
   | 'payments'
   | 'announcements'
   | 'timetables'
+  | 'courses'
+  | 'media-center'
   | 'settings'
   | 'roadmap';
 
@@ -1012,8 +1016,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     { id: 'payments', label: 'Dues & Activation Codes', icon: KeyRound },
     { id: 'announcements', label: 'Public Announcements', icon: Megaphone },
     { id: 'timetables', label: 'Timetables & Notices', icon: Calendar },
+    { id: 'courses', label: 'Courses & Materials', icon: BookOpen },
+    { id: 'media-center', label: 'Media Centre', icon: ImageIcon },
     { id: 'settings', label: 'Portal Settings', icon: Settings },
-    { id: 'roadmap', label: 'Phase 4 Modules', icon: Activity },
+    { id: 'roadmap', label: 'Active Modules', icon: Activity },
   ];
 
   return (
@@ -2452,6 +2458,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
           {section === 'timetables' && <AdminTimetablesPanel authFetch={authFetch} />}
 
+          {section === 'courses' && (
+            <AdminCoursesMaterialsPanel authFetch={authFetch} onStatsChanged={loadAll} />
+          )}
+
+          {section === 'media-center' && <AdminMediaCenterPanel authFetch={authFetch} />}
+
           {section === 'settings' && (
             <section className="max-w-2xl rounded-xl border border-slate-200 bg-white p-6">
               <h2 className="font-display text-lg font-semibold text-[#0B1F3A]">
@@ -2546,20 +2558,20 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     'Manage departmental lectures, practical labs, university general timetables, exam schedules, and lecturer notices.',
                 },
                 {
-                  phase: 'Phase 4',
+                  phase: 'Active Now',
                   title: 'Course Materials & Past Questions',
                   icon: BookOpen,
-                  actionSection: null,
+                  actionSection: 'courses' as const,
                   summary:
-                    'Upload protected PDFs and lecture notes grouped under CEE 101, PHY 107, COS 101, and MTH 101.',
+                    'Edit 100-level COET/CCE courses, add remaining courses, and upload protected PDFs and past questions.',
                 },
                 {
-                  phase: 'Phase 4',
+                  phase: 'Active Now',
                   title: 'Departmental Media Centre',
-                  icon: Activity,
-                  actionSection: null,
+                  icon: ImageIcon,
+                  actionSection: 'media-center' as const,
                   summary:
-                    'Share verified departmental event photos, posters, and orientation videos via private storage.',
+                    'Share verified departmental event photos, posters, and orientation videos via private storage (Students Only or Public).',
                 },
               ].map((item) => {
                 const Icon = item.icon;

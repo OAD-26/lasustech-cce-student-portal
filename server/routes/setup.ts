@@ -247,13 +247,15 @@ router.get('/migration-sql', async (req: AuthenticatedRequest, res: Response) =>
   const requestId = getRequestId(req);
   const fileParam = String(req.query.file || '001');
   const requested =
-    fileParam === '005'
-      ? '005_payment_receipts_optional.sql'
-      : fileParam === '004'
-        ? '004_announcements_media_and_timetables.sql'
-        : fileParam === '003'
-          ? '003_matric_and_admin_auth.sql'
-          : '001_initial_schema.sql';
+    fileParam === '006'
+      ? '006_courses_and_media_center.sql'
+      : fileParam === '005'
+        ? '005_payment_receipts_optional.sql'
+        : fileParam === '004'
+          ? '004_announcements_media_and_timetables.sql'
+          : fileParam === '003'
+            ? '003_matric_and_admin_auth.sql'
+            : '001_initial_schema.sql';
   const migrationsDir = path.resolve(process.cwd(), 'supabase', 'migrations');
   const sqlPath = path.resolve(migrationsDir, requested);
 

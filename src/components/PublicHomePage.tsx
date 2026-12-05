@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import type { PortalRoute, PublicOverview, TimetableScheduleType } from '../types/portal.ts';
+import { formatMediaCategoryLabel } from './AdminMediaCenterPanel.tsx';
 import { formatScheduleTypeLabel } from './AdminTimetablesPanel.tsx';
 import { AnnouncementMediaPreview, TimetableAttachmentPreview } from './MediaPreview.tsx';
 
@@ -197,7 +198,7 @@ export function PublicHomePage({
                   </div>
                   <p className="mt-2 text-sm leading-relaxed text-slate-600">
                     Handouts, lecture slides, and past exam papers neatly grouped under CEE 101,
-                    PHY 107, COS 101, and MTH 101.
+                    MTH 101/103, PHY 101/103/107, CHM 107, COS 101/107, GET 101, GST 111, and YOR 101.
                   </p>
                 </div>
 
@@ -417,6 +418,72 @@ export function PublicHomePage({
                         />
                       </article>
                     ))}
+                </div>
+              </div>
+            )}
+
+          {/* Public Departmental Media Gallery (only items explicitly switched to Public by Admin) */}
+          {overview?.connected &&
+            overview?.schemaReady &&
+            overview.publicMedia &&
+            overview.publicMedia.length > 0 && (
+              <div className="mt-12 border-t border-slate-200 pt-10">
+                <div>
+                  <p className="text-sm font-medium text-[#A87E15]">
+                    Departmental Media Centre
+                  </p>
+                  <h3 className="mt-1 font-display text-xl font-bold tracking-tight text-[#0B1F3A] sm:text-2xl">
+                    Verified Event Photos, Posters &amp; Orientation Media
+                  </h3>
+                </div>
+
+                <div className="mt-6 grid grid-cols-1 gap-5 md:grid-cols-2">
+                  {overview.publicMedia.map((item) => {
+                    const previewUrl = item.media_signed_url || item.external_media_url;
+                    const isPdfPoster = item.mime_type === 'application/pdf';
+                    return (
+                      <article
+                        key={item.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/50 p-5"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                          <span className="font-semibold text-[#A87E15]">
+                            {formatMediaCategoryLabel(item.category)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="capitalize">{item.media_type}</span>
+                          <span aria-hidden="true">·</span>
+                          <time dateTime={item.created_at} className="tabular-nums">
+                            {formatDate(item.created_at)}
+                          </time>
+                        </div>
+                        <h4 className="mt-1.5 font-display text-base font-semibold text-[#0B1F3A]">
+                          {item.title}
+                        </h4>
+                        {item.description && (
+                          <p className="mt-1.5 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                            {item.description}
+                          </p>
+                        )}
+                        {isPdfPoster ? (
+                          <TimetableAttachmentPreview
+                            url={previewUrl}
+                            mimeType={item.mime_type}
+                            fileName={item.file_name || `${item.title}.pdf`}
+                            title={item.title}
+                          />
+                        ) : (
+                          <AnnouncementMediaPreview
+                            mediaType={item.media_type === 'video' ? 'video' : 'image'}
+                            mediaUrl={previewUrl}
+                            title={item.title}
+                            fileName={item.file_name}
+                            compact
+                          />
+                        )}
+                      </article>
+                    );
+                  })}
                 </div>
               </div>
             )}

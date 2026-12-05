@@ -1,14 +1,34 @@
 import { ArrowLeft, Lock, ShieldAlert } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
-import { AdminDashboardPage } from './components/AdminDashboardPage.tsx';
-import { AdminLoginPage } from './components/AdminLoginPage.tsx';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Navbar } from './components/Navbar.tsx';
 import { PublicHomePage } from './components/PublicHomePage.tsx';
-import { SetupWizardPage } from './components/SetupWizardPage.tsx';
-import { StudentDashboardPage } from './components/StudentDashboardPage.tsx';
-import { StudentActivationPage, StudentLoginPage } from './components/StudentPortalAuthPages.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { ToastProvider } from './context/ToastContext.tsx';
+
+const AdminLoginPage = lazy(() =>
+  import('./components/AdminLoginPage.tsx').then((m) => ({ default: m.AdminLoginPage })),
+);
+const StudentLoginPage = lazy(() =>
+  import('./components/StudentPortalAuthPages.tsx').then((m) => ({
+    default: m.StudentLoginPage,
+  })),
+);
+const StudentActivationPage = lazy(() =>
+  import('./components/StudentPortalAuthPages.tsx').then((m) => ({
+    default: m.StudentActivationPage,
+  })),
+);
+const AdminDashboardPage = lazy(() =>
+  import('./components/AdminDashboardPage.tsx').then((m) => ({ default: m.AdminDashboardPage })),
+);
+const StudentDashboardPage = lazy(() =>
+  import('./components/StudentDashboardPage.tsx').then((m) => ({
+    default: m.StudentDashboardPage,
+  })),
+);
+const SetupWizardPage = lazy(() =>
+  import('./components/SetupWizardPage.tsx').then((m) => ({ default: m.SetupWizardPage })),
+);
 import type { AuthUser, PortalRoute, PublicOverview } from './types/portal.ts';
 import { logClientError, readApiResponse } from './utils/api.ts';
 
@@ -140,39 +160,47 @@ function PortalShell() {
     <div className="min-h-screen bg-white text-slate-900">
       <Navbar currentRoute={route} onNavigate={handleNavigate} user={user} />
 
-      {route === 'home' && (
-        <PublicHomePage
-          overview={publicOverview}
-          loading={loading}
-          onNavigate={handleNavigate}
-        />
-      )}
+      <Suspense
+        fallback={
+          <main className="min-h-[calc(100vh-4rem)] bg-slate-50 px-4 py-16 text-center text-sm text-slate-600">
+            Loading portal workspace...
+          </main>
+        }
+      >
+        {route === 'home' && (
+          <PublicHomePage
+            overview={publicOverview}
+            loading={loading}
+            onNavigate={handleNavigate}
+          />
+        )}
 
-      {route === 'admin-setup' &&
-        (user?.role === 'admin' ? (
-          <SetupWizardPage onNavigate={handleNavigate} />
-        ) : (
-          <AdminOnlyRouteGuard user={user} onNavigate={handleNavigate} />
-        ))}
+        {route === 'admin-setup' &&
+          (user?.role === 'admin' ? (
+            <SetupWizardPage onNavigate={handleNavigate} />
+          ) : (
+            <AdminOnlyRouteGuard user={user} onNavigate={handleNavigate} />
+          ))}
 
-      {route === 'admin-login' && <AdminLoginPage onNavigate={handleNavigate} />}
+        {route === 'admin-login' && <AdminLoginPage onNavigate={handleNavigate} />}
 
-      {route === 'admin-dashboard' &&
-        (user?.role === 'admin' ? (
-          <AdminDashboardPage onNavigate={handleNavigate} />
-        ) : (
-          <AdminLoginPage onNavigate={handleNavigate} />
-        ))}
+        {route === 'admin-dashboard' &&
+          (user?.role === 'admin' ? (
+            <AdminDashboardPage onNavigate={handleNavigate} />
+          ) : (
+            <AdminLoginPage onNavigate={handleNavigate} />
+          ))}
 
-      {route === 'student-login' && (
-        <StudentLoginPage portalUnavailable={portalUnavailable} onNavigate={handleNavigate} />
-      )}
+        {route === 'student-login' && (
+          <StudentLoginPage portalUnavailable={portalUnavailable} onNavigate={handleNavigate} />
+        )}
 
-      {route === 'student-activate' && (
-        <StudentActivationPage portalUnavailable={portalUnavailable} onNavigate={handleNavigate} />
-      )}
+        {route === 'student-activate' && (
+          <StudentActivationPage portalUnavailable={portalUnavailable} onNavigate={handleNavigate} />
+        )}
 
-      {route === 'student-dashboard' && <StudentDashboardPage onNavigate={handleNavigate} />}
+        {route === 'student-dashboard' && <StudentDashboardPage onNavigate={handleNavigate} />}
+      </Suspense>
     </div>
   );
 }

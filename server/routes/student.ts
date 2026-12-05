@@ -4,6 +4,8 @@ import { getSupabaseAdmin } from '../config/supabase.ts';
 import { requireStudent, type AuthenticatedRequest } from '../middleware/auth.ts';
 import {
   fetchAnnouncementsWithMedia,
+  fetchCoursesWithMaterials,
+  fetchDepartmentalMediaItems,
   fetchTimetableNotices,
 } from '../utils/contentStore.ts';
 import { getRequestId, logError, logWarn } from '../utils/logger.ts';
@@ -67,27 +69,30 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
       return;
     }
 
-    const [announcementsRes, timetablesRes, coursesRes, settingsRes] = await Promise.all([
-      fetchAnnouncementsWithMedia(supabase, {
-        publicOnly: false,
-        onlyPublished: true,
-        limit: 30,
-      }),
-      fetchTimetableNotices(supabase, {
-        publicOnly: false,
-        limit: 100,
-      }),
-      supabase
-        .from('courses')
-        .select('id, course_code, course_title, level, semester, units, description')
-        .eq('level', student.level)
-        .order('course_code', { ascending: true }),
-      supabase
-        .from('portal_settings')
-        .select('support_email, support_office')
-        .eq('id', 1)
-        .maybeSingle(),
-    ]);
+    const [announcementsRes, timetablesRes, coursesAndMatsRes, mediaCenterRes, settingsRes] =
+      await Promise.all([
+        fetchAnnouncementsWithMedia(supabase, {
+          publicOnly: false,
+          onlyPublished: true,
+          limit: 30,
+        }),
+        fetchTimetableNotices(supabase, {
+          publicOnly: false,
+          limit: 100,
+        }),
+        fetchCoursesWithMaterials(supabase, {
+          level: student.level,
+        }),
+        fetchDepartmentalMediaItems(supabase, {
+          publicOnly: false,
+          limit: 80,
+        }),
+        supabase
+          .from('portal_settings')
+          .select('support_email, support_office')
+          .eq('id', 1)
+          .maybeSingle(),
+      ]);
 
     if (announcementsRes.error) {
       logError('student-dashboard', 'ANNOUNCEMENTS_FETCH_FAILED', announcementsRes.error, {
@@ -101,11 +106,17 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
         studentId: student.id,
       });
     }
-    if (coursesRes.error) {
-      logError('student-dashboard', 'COURSES_FETCH_FAILED', coursesRes.error, {
+    if (coursesAndMatsRes.error) {
+      logError('student-dashboard', 'COURSES_FETCH_FAILED', coursesAndMatsRes.error, {
         requestId,
         studentId: student.id,
         level: student.level,
+      });
+    }
+    if (mediaCenterRes.error) {
+      logError('student-dashboard', 'MEDIA_CENTER_FETCH_FAILED', mediaCenterRes.error, {
+        requestId,
+        studentId: student.id,
       });
     }
     if (settingsRes.error) {
@@ -119,7 +130,9 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
       student,
       announcements: announcementsRes.items || [],
       timetables: timetablesRes.items || [],
-      courses: coursesRes.data || [],
+      courses: coursesAndMatsRes.courses || [],
+      courseMaterials: coursesAndMatsRes.materials || [],
+      mediaItems: mediaCenterRes.items || [],
       support: settingsRes.data || null,
     });
   } catch (err) {

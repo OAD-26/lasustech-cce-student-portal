@@ -4,7 +4,10 @@ import { getSupabaseAdmin } from '../config/supabase.ts';
 import type { AuthenticatedRequest } from '../middleware/auth.ts';
 import {
   checkMediaSchemaUpgraded,
+  encodeMediaCenterDescription,
   fetchAnnouncementsWithMedia,
+  fetchCoursesWithMaterials,
+  fetchDepartmentalMediaItems,
   fetchTimetableNotices,
   type AnnouncementCategory,
   type TimetableScheduleType,
@@ -18,6 +21,7 @@ import {
 import {
   buildStorageObjectPath,
   classifyMimeType,
+  createSignedReadUrl,
   ensurePrivateBucket,
   isAllowedBucket,
   isSchemaUpgradeMissingError,
@@ -77,7 +81,7 @@ router.post('/media/upload-url', async (req: AuthenticatedRequest, res: Response
     return;
   }
 
-  const { bucket, fileName, mimeType, fileSizeBytes } = req.body || {};
+  const { bucket, fileName, mimeType, fileSizeBytes, purpose } = req.body || {};
 
   if (!isAllowedBucket(bucket)) {
     res.status(400).json({ error: 'Invalid upload storage bucket.', requestId });
@@ -117,7 +121,13 @@ router.post('/media/upload-url', async (req: AuthenticatedRequest, res: Response
         ? 'announcements'
         : bucket === 'payment-receipts'
           ? 'receipts'
-          : 'timetables';
+          : bucket === 'course-materials'
+            ? 'materials'
+            : bucket === 'past-questions'
+              ? 'past-questions'
+              : purpose === 'media-center'
+                ? 'media-center'
+                : 'timetables';
     const storagePath = buildStorageObjectPath(folder, fileName);
 
     const { data, error } = await supabase.storage
@@ -203,12 +213,19 @@ router.post(
         return;
       }
 
+      const purpose = req.body?.purpose;
       const folder =
         bucket === 'announcement-attachments'
           ? 'announcements'
           : bucket === 'payment-receipts'
             ? 'receipts'
-            : 'timetables';
+            : bucket === 'course-materials'
+              ? 'materials'
+              : bucket === 'past-questions'
+                ? 'past-questions'
+                : purpose === 'media-center'
+                  ? 'media-center'
+                  : 'timetables';
       const storagePath = buildStorageObjectPath(folder, file.originalname);
       const cleanMime = file.mimetype.trim().toLowerCase().split(';')[0];
 
@@ -1130,6 +1147,750 @@ router.delete('/timetables/:id', async (req: AuthenticatedRequest, res: Response
   } catch (err) {
     logError('admin-timetables', 'DELETE_EXCEPTION', err, { requestId, itemId });
     res.status(500).json({ error: 'Unexpected error deleting timetable entry.', requestId });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// 4. COURSES CATALOG & PROTECTED COURSE MATERIALS / PAST QUESTIONS CRUD
+// ----------------------------------------------------------------------------
+const VALID_MATERIAL_TYPES = new Set(['note', 'handout', 'past_question']);
+
+router.get('/courses', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  try {
+    const result = await fetchCoursesWithMaterials(supabase);
+    if (result.error) {
+      logError('admin-courses', 'LIST_FAILED', result.error, { requestId });
+      res.status(500).json({ error: 'Unable to load courses and materials.', requestId });
+      return;
+    }
+
+    res.json({
+      courses: result.courses,
+      materials: result.materials,
+      requestId,
+    });
+  } catch (err) {
+    logError('admin-courses', 'LIST_EXCEPTION', err, { requestId });
+    res.status(500).json({ error: 'Unexpected error loading courses.', requestId });
+  }
+});
+
+router.post('/courses', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const { courseCode, courseTitle, level, semester, units, description } = req.body || {};
+
+  if (typeof courseCode !== 'string' || !courseCode.trim() || typeof courseTitle !== 'string' || !courseTitle.trim()) {
+    res.status(400).json({ error: 'Course code and course title are required.', requestId });
+    return;
+  }
+
+  const cleanCode = courseCode.trim().toUpperCase().replace(/\s+/g, ' ').slice(0, 40);
+  const cleanTitle = courseTitle.trim().slice(0, 140);
+  const parsedLevel = [100, 200, 300, 400, 500].includes(Number(level)) ? Number(level) : 100;
+  const cleanSemester =
+    typeof semester === 'string' && semester.trim() ? semester.trim().slice(0, 40) : 'First Semester';
+  const parsedUnits = Number.isInteger(Number(units)) && Number(units) >= 0 && Number(units) <= 12
+    ? Number(units)
+    : 2;
+  const cleanDesc = typeof description === 'string' && description.trim() ? description.trim().slice(0, 500) : null;
+
+  try {
+    const { data, error } = await supabase
+      .from('courses')
+      .insert({
+        course_code: cleanCode,
+        course_title: cleanTitle,
+        level: parsedLevel,
+        semester: cleanSemester,
+        units: parsedUnits,
+        description: cleanDesc,
+      })
+      .select('id, course_code, course_title, level, semester, units, description, created_at')
+      .single();
+
+    if (error) {
+      logError('admin-courses', 'CREATE_FAILED', error, { requestId, cleanCode });
+      res.status(error.code === '23505' ? 409 : 400).json({
+        error:
+          error.code === '23505'
+            ? `Course "${cleanCode}" already exists.`
+            : error.message || 'Unable to add course.',
+        requestId,
+      });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'COURSE_CREATED',
+      targetType: 'course',
+      targetId: data.id,
+      outcome: 'SUCCESS',
+      summary: `Added course ${cleanCode} (${cleanTitle}).`,
+      details: { course_code: cleanCode, course_title: cleanTitle, level: parsedLevel, units: parsedUnits },
+    });
+
+    res.status(201).json({ course: data, requestId });
+  } catch (err) {
+    logError('admin-courses', 'CREATE_EXCEPTION', err, { requestId });
+    res.status(500).json({ error: 'Unexpected error creating course.', requestId });
+  }
+});
+
+router.patch('/courses/:id', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const courseId = req.params.id;
+  const { courseCode, courseTitle, level, semester, units, description } = req.body || {};
+
+  try {
+    const { data: existing, error: findErr } = await supabase
+      .from('courses')
+      .select('*')
+      .eq('id', courseId)
+      .maybeSingle();
+
+    if (findErr) {
+      res.status(500).json({ error: 'Unable to look up course.', requestId });
+      return;
+    }
+    if (!existing) {
+      res.status(404).json({ error: 'Course not found.', requestId });
+      return;
+    }
+
+    const updates: Record<string, unknown> = {};
+    if (typeof courseCode === 'string' && courseCode.trim()) {
+      updates.course_code = courseCode.trim().toUpperCase().replace(/\s+/g, ' ').slice(0, 40);
+    }
+    if (typeof courseTitle === 'string' && courseTitle.trim()) {
+      updates.course_title = courseTitle.trim().slice(0, 140);
+    }
+    if (level !== undefined && [100, 200, 300, 400, 500].includes(Number(level))) {
+      updates.level = Number(level);
+    }
+    if (typeof semester === 'string' && semester.trim()) {
+      updates.semester = semester.trim().slice(0, 40);
+    }
+    if (units !== undefined && Number.isInteger(Number(units)) && Number(units) >= 0 && Number(units) <= 12) {
+      updates.units = Number(units);
+    }
+    if (description !== undefined) {
+      updates.description =
+        typeof description === 'string' && description.trim() ? description.trim().slice(0, 500) : null;
+    }
+
+    const { data, error } = await supabase
+      .from('courses')
+      .update(updates)
+      .eq('id', courseId)
+      .select('id, course_code, course_title, level, semester, units, description, created_at')
+      .single();
+
+    if (error) {
+      res.status(error.code === '23505' ? 409 : 400).json({
+        error:
+          error.code === '23505'
+            ? 'Another course already uses that course code.'
+            : error.message || 'Unable to update course.',
+        requestId,
+      });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'COURSE_UPDATED',
+      targetType: 'course',
+      targetId: courseId,
+      outcome: 'SUCCESS',
+      summary: `Updated course ${data.course_code} (${data.course_title}).`,
+      details: { previousCode: existing.course_code, updates },
+    });
+
+    res.json({ course: data, requestId });
+  } catch (err) {
+    logError('admin-courses', 'UPDATE_EXCEPTION', err, { requestId, courseId });
+    res.status(500).json({ error: 'Unexpected error updating course.', requestId });
+  }
+});
+
+router.delete('/courses/:id', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const courseId = req.params.id;
+  try {
+    const { data: existing } = await supabase
+      .from('courses')
+      .select('id, course_code, course_title')
+      .eq('id', courseId)
+      .maybeSingle();
+
+    if (!existing) {
+      res.status(404).json({ error: 'Course not found.', requestId });
+      return;
+    }
+
+    const { data: mats } = await supabase
+      .from('course_materials')
+      .select('storage_bucket, storage_path')
+      .eq('course_id', courseId);
+
+    for (const m of mats || []) {
+      await removeStorageObjectQuietly(supabase, m.storage_bucket, m.storage_path);
+    }
+
+    const { error } = await supabase.from('courses').delete().eq('id', courseId);
+    if (error) {
+      res.status(400).json({ error: error.message || 'Unable to delete course.', requestId });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'COURSE_DELETED',
+      targetType: 'course',
+      targetId: courseId,
+      outcome: 'SUCCESS',
+      summary: `Removed course ${existing.course_code} (${existing.course_title}).`,
+      details: { course_code: existing.course_code },
+    });
+
+    res.json({ deleted: true, requestId });
+  } catch (err) {
+    logError('admin-courses', 'DELETE_EXCEPTION', err, { requestId, courseId });
+    res.status(500).json({ error: 'Unexpected error deleting course.', requestId });
+  }
+});
+
+router.post('/courses/:courseId/materials', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const courseId = req.params.courseId;
+  const {
+    title,
+    description,
+    materialType,
+    storageBucket,
+    storagePath,
+    fileName,
+    fileSizeBytes,
+    mimeType,
+  } = req.body || {};
+
+  if (typeof title !== 'string' || !title.trim()) {
+    res.status(400).json({ error: 'Material title is required.', requestId });
+    return;
+  }
+
+  const cleanType = VALID_MATERIAL_TYPES.has(materialType) ? materialType : 'note';
+  const expectedBucket = cleanType === 'past_question' ? 'past-questions' : 'course-materials';
+
+  if (
+    typeof storageBucket !== 'string' ||
+    (storageBucket !== 'course-materials' && storageBucket !== 'past-questions') ||
+    typeof storagePath !== 'string' ||
+    !isValidStoragePath(storagePath.trim())
+  ) {
+    res.status(400).json({ error: 'Please upload a valid PDF, slide deck, or document image.', requestId });
+    return;
+  }
+
+  const cleanTitle = title.trim().slice(0, 160);
+  const cleanDesc = typeof description === 'string' && description.trim() ? description.trim().slice(0, 500) : null;
+  const cleanBucket = storageBucket || expectedBucket;
+  const cleanPath = storagePath.trim();
+  const cleanFileName =
+    typeof fileName === 'string' && fileName.trim() ? sanitizeUploadFileName(fileName) : `${cleanTitle}.pdf`;
+  const cleanMime =
+    typeof mimeType === 'string' && mimeType.trim()
+      ? mimeType.trim().toLowerCase().split(';')[0]
+      : 'application/pdf';
+  const parsedSize = Number.isFinite(Number(fileSizeBytes)) && Number(fileSizeBytes) >= 0 ? Number(fileSizeBytes) : 0;
+
+  try {
+    const { data: course } = await supabase
+      .from('courses')
+      .select('id, course_code, course_title')
+      .eq('id', courseId)
+      .maybeSingle();
+
+    if (!course) {
+      res.status(404).json({ error: 'Selected course was not found.', requestId });
+      return;
+    }
+
+    const { data, error } = await supabase
+      .from('course_materials')
+      .insert({
+        course_id: courseId,
+        title: cleanTitle,
+        description: cleanDesc,
+        material_type: cleanType,
+        storage_bucket: cleanBucket,
+        storage_path: cleanPath,
+        file_name: cleanFileName,
+        file_size_bytes: parsedSize,
+        mime_type: cleanMime,
+        uploaded_by: req.authUser.id,
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      logError('admin-course-materials', 'INSERT_FAILED', error, { requestId, courseId });
+      res.status(400).json({ error: error?.message || 'Unable to save course material.', requestId });
+      return;
+    }
+
+    const signedUrl = await createSignedReadUrl(supabase, cleanBucket, cleanPath, 3600);
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'COURSE_MATERIAL_UPLOADED',
+      targetType: 'course_material',
+      targetId: data.id,
+      outcome: 'SUCCESS',
+      summary: `Uploaded ${cleanType.replace('_', ' ')} "${cleanTitle}" under ${course.course_code}.`,
+      details: {
+        course_code: course.course_code,
+        material_type: cleanType,
+        file_name: cleanFileName,
+        storage_bucket: cleanBucket,
+      },
+    });
+
+    res.status(201).json({
+      material: {
+        ...data,
+        signed_url: signedUrl,
+      },
+      requestId,
+    });
+  } catch (err) {
+    logError('admin-course-materials', 'CREATE_EXCEPTION', err, { requestId, courseId });
+    res.status(500).json({ error: 'Unexpected error saving course material.', requestId });
+  }
+});
+
+router.delete('/course-materials/:id', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const materialId = req.params.id;
+  try {
+    const { data: existing } = await supabase
+      .from('course_materials')
+      .select('id, title, storage_bucket, storage_path, course_id')
+      .eq('id', materialId)
+      .maybeSingle();
+
+    if (!existing) {
+      res.status(404).json({ error: 'Course material not found.', requestId });
+      return;
+    }
+
+    await removeStorageObjectQuietly(supabase, existing.storage_bucket, existing.storage_path);
+    const { error } = await supabase.from('course_materials').delete().eq('id', materialId);
+    if (error) {
+      res.status(400).json({ error: error.message || 'Unable to delete material.', requestId });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'COURSE_MATERIAL_DELETED',
+      targetType: 'course_material',
+      targetId: materialId,
+      outcome: 'SUCCESS',
+      summary: `Deleted protected course material "${existing.title}".`,
+      details: { course_id: existing.course_id },
+    });
+
+    res.json({ deleted: true, requestId });
+  } catch (err) {
+    logError('admin-course-materials', 'DELETE_EXCEPTION', err, { requestId, materialId });
+    res.status(500).json({ error: 'Unexpected error deleting course material.', requestId });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// 5. DEPARTMENTAL MEDIA CENTRE CRUD (Student-only by default, toggleable to Public)
+// ----------------------------------------------------------------------------
+const VALID_MEDIA_CENTER_CATEGORIES = new Set([
+  'events',
+  'departmental',
+  'orientation',
+  'posters',
+  'laboratory',
+]);
+
+router.get('/media-center', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  try {
+    const result = await fetchDepartmentalMediaItems(supabase, { publicOnly: false, limit: 120 });
+    if (result.error) {
+      logError('admin-media-center', 'LIST_FAILED', result.error, { requestId });
+      res.status(500).json({ error: 'Unable to load Departmental Media Centre.', requestId });
+      return;
+    }
+    res.json({ items: result.items, requestId });
+  } catch (err) {
+    logError('admin-media-center', 'LIST_EXCEPTION', err, { requestId });
+    res.status(500).json({ error: 'Unexpected error loading Media Centre.', requestId });
+  }
+});
+
+router.post('/media-center', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const {
+    title,
+    description,
+    category,
+    mediaType,
+    isPublic,
+    storageBucket,
+    storagePath,
+    mimeType,
+    fileName,
+    externalMediaUrl,
+  } = req.body || {};
+
+  if (typeof title !== 'string' || !title.trim()) {
+    res.status(400).json({ error: 'Media item title is required.', requestId });
+    return;
+  }
+
+  const cleanTitle = title.trim().slice(0, 160);
+  const cleanDesc = typeof description === 'string' && description.trim() ? description.trim().slice(0, 600) : null;
+  const cleanCategory =
+    typeof category === 'string' && VALID_MEDIA_CENTER_CATEGORIES.has(category.trim())
+      ? category.trim()
+      : 'departmental';
+  const cleanIsPublic = isPublic === true; // defaults to false (Verified Students Only)
+
+  let cleanBucket = 'student-media';
+  let cleanPath = '';
+  let cleanMime = 'image/jpeg';
+  let cleanFileName: string | null = null;
+  let cleanExternalUrl: string | null = null;
+  let cleanMediaType: 'image' | 'poster' | 'video' =
+    mediaType === 'poster' || mediaType === 'video' ? mediaType : 'image';
+
+  if (typeof storageBucket === 'string' && typeof storagePath === 'string' && storagePath.trim()) {
+    if (!isAllowedBucket(storageBucket) || !isValidStoragePath(storagePath.trim())) {
+      res.status(400).json({ error: 'Invalid storage file reference.', requestId });
+      return;
+    }
+    cleanBucket = storageBucket;
+    cleanPath = storagePath.trim();
+    cleanMime =
+      typeof mimeType === 'string' && mimeType.trim()
+        ? mimeType.trim().toLowerCase().split(';')[0]
+        : 'image/jpeg';
+    cleanFileName =
+      typeof fileName === 'string' && fileName.trim() ? sanitizeUploadFileName(fileName) : cleanTitle;
+    if (cleanMime.startsWith('video/')) {
+      cleanMediaType = 'video';
+    }
+  } else if (typeof externalMediaUrl === 'string' && externalMediaUrl.trim()) {
+    const safeUrl = sanitizeExternalHttpUrl(externalMediaUrl);
+    if (!safeUrl) {
+      res.status(400).json({ error: 'External media link must be a valid https:// or http:// URL.', requestId });
+      return;
+    }
+    cleanBucket = 'external-url';
+    cleanPath = safeUrl;
+    cleanExternalUrl = safeUrl;
+    const lower = safeUrl.toLowerCase();
+    cleanMediaType =
+      mediaType === 'video' ||
+      lower.includes('youtube.com') ||
+      lower.includes('youtu.be') ||
+      lower.includes('vimeo.com') ||
+      /\.(mp4|webm|mov)(\?|$)/.test(lower)
+        ? 'video'
+        : mediaType === 'poster'
+          ? 'poster'
+          : 'image';
+    cleanMime = cleanMediaType === 'video' ? 'video/mp4' : 'image/jpeg';
+  } else {
+    res.status(400).json({ error: 'Please upload a photo, poster, PDF, or video (or provide a link).', requestId });
+    return;
+  }
+
+  try {
+    let createdId: string | null = null;
+
+    const fullInsert = await supabase
+      .from('media_items')
+      .insert({
+        title: cleanTitle,
+        description: cleanDesc,
+        category: cleanCategory,
+        media_type: cleanMediaType,
+        storage_bucket: cleanBucket,
+        storage_path: cleanPath,
+        mime_type: cleanMime,
+        is_public: cleanIsPublic,
+        file_name: cleanFileName,
+        external_media_url: cleanExternalUrl,
+        uploaded_by: req.authUser.id,
+      })
+      .select('id')
+      .single();
+
+    if (fullInsert.error && isSchemaUpgradeMissingError(fullInsert.error)) {
+      const encodedDesc = encodeMediaCenterDescription({
+        text: cleanDesc,
+        is_public: cleanIsPublic,
+        file_name: cleanFileName,
+        external_media_url: cleanExternalUrl,
+      });
+
+      const baseInsert = await supabase
+        .from('media_items')
+        .insert({
+          title: cleanTitle,
+          description: encodedDesc,
+          category: cleanCategory,
+          media_type: cleanMediaType,
+          storage_bucket: cleanBucket,
+          storage_path: cleanPath,
+          mime_type: cleanMime,
+          uploaded_by: req.authUser.id,
+        })
+        .select('id')
+        .single();
+
+      if (baseInsert.error || !baseInsert.data) {
+        logError('admin-media-center', 'BASE_INSERT_FAILED', baseInsert.error, { requestId });
+        res.status(400).json({ error: baseInsert.error?.message || 'Unable to upload media item.', requestId });
+        return;
+      }
+      createdId = baseInsert.data.id;
+    } else if (fullInsert.error || !fullInsert.data) {
+      logError('admin-media-center', 'INSERT_FAILED', fullInsert.error, { requestId });
+      res.status(400).json({ error: fullInsert.error?.message || 'Unable to upload media item.', requestId });
+      return;
+    } else {
+      createdId = fullInsert.data.id;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'MEDIA_CENTER_CREATED',
+      targetType: 'media_item',
+      targetId: createdId,
+      outcome: 'SUCCESS',
+      summary: `Added ${cleanMediaType} "${cleanTitle}" to Media Centre (${cleanIsPublic ? 'Public & Students' : 'Students Only'}).`,
+      details: {
+        title: cleanTitle,
+        category: cleanCategory,
+        media_type: cleanMediaType,
+        is_public: cleanIsPublic,
+      },
+    });
+
+    const refreshed = await fetchDepartmentalMediaItems(supabase, { publicOnly: false, limit: 120 });
+    const created = refreshed.items.find((i) => i.id === createdId) || null;
+    res.status(201).json({ item: created, requestId });
+  } catch (err) {
+    logError('admin-media-center', 'CREATE_EXCEPTION', err, { requestId });
+    res.status(500).json({ error: 'Unexpected error publishing media item.', requestId });
+  }
+});
+
+router.patch('/media-center/:id', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const itemId = req.params.id;
+  const { title, description, category, mediaType, isPublic } = req.body || {};
+
+  try {
+    const { items } = await fetchDepartmentalMediaItems(supabase, { publicOnly: false, limit: 200 });
+    const existing = items.find((i) => i.id === itemId);
+    if (!existing) {
+      res.status(404).json({ error: 'Media Centre item not found.', requestId });
+      return;
+    }
+
+    const nextTitle = typeof title === 'string' && title.trim() ? title.trim().slice(0, 160) : existing.title;
+    const nextDesc =
+      description !== undefined
+        ? typeof description === 'string' && description.trim()
+          ? description.trim().slice(0, 600)
+          : null
+        : existing.description;
+    const nextCat =
+      typeof category === 'string' && VALID_MEDIA_CENTER_CATEGORIES.has(category.trim())
+        ? category.trim()
+        : existing.category;
+    const nextMediaType =
+      mediaType === 'image' || mediaType === 'poster' || mediaType === 'video'
+        ? mediaType
+        : existing.media_type;
+    const nextIsPublic = typeof isPublic === 'boolean' ? isPublic : existing.is_public;
+
+    const fullUpdate = await supabase
+      .from('media_items')
+      .update({
+        title: nextTitle,
+        description: nextDesc,
+        category: nextCat,
+        media_type: nextMediaType,
+        is_public: nextIsPublic,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', itemId)
+      .select('id')
+      .single();
+
+    if (fullUpdate.error && isSchemaUpgradeMissingError(fullUpdate.error)) {
+      const encodedDesc = encodeMediaCenterDescription({
+        text: nextDesc,
+        is_public: nextIsPublic,
+        file_name: existing.file_name,
+        external_media_url: existing.external_media_url,
+      });
+
+      const baseUpdate = await supabase
+        .from('media_items')
+        .update({
+          title: nextTitle,
+          description: encodedDesc,
+          category: nextCat,
+          media_type: nextMediaType,
+        })
+        .eq('id', itemId);
+
+      if (baseUpdate.error) {
+        res.status(400).json({ error: baseUpdate.error.message || 'Unable to update media item.', requestId });
+        return;
+      }
+    } else if (fullUpdate.error) {
+      res.status(400).json({ error: fullUpdate.error.message || 'Unable to update media item.', requestId });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'MEDIA_CENTER_UPDATED',
+      targetType: 'media_item',
+      targetId: itemId,
+      outcome: 'SUCCESS',
+      summary: `Updated Media Centre item "${nextTitle}" (${nextIsPublic ? 'Public & Students' : 'Students Only'}).`,
+      details: {
+        title: nextTitle,
+        category: nextCat,
+        is_public: nextIsPublic,
+      },
+    });
+
+    const refreshed = await fetchDepartmentalMediaItems(supabase, { publicOnly: false, limit: 120 });
+    const updated = refreshed.items.find((i) => i.id === itemId) || null;
+    res.json({ item: updated, requestId });
+  } catch (err) {
+    logError('admin-media-center', 'UPDATE_EXCEPTION', err, { requestId, itemId });
+    res.status(500).json({ error: 'Unexpected error updating Media Centre item.', requestId });
+  }
+});
+
+router.delete('/media-center/:id', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  const itemId = req.params.id;
+  try {
+    const { items } = await fetchDepartmentalMediaItems(supabase, { publicOnly: false, limit: 200 });
+    const existing = items.find((i) => i.id === itemId);
+    if (!existing) {
+      res.status(404).json({ error: 'Media Centre item not found.', requestId });
+      return;
+    }
+
+    await removeStorageObjectQuietly(supabase, existing.storage_bucket, existing.storage_path);
+    const { error } = await supabase.from('media_items').delete().eq('id', itemId);
+    if (error) {
+      res.status(400).json({ error: error.message || 'Unable to delete media item.', requestId });
+      return;
+    }
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'MEDIA_CENTER_DELETED',
+      targetType: 'media_item',
+      targetId: itemId,
+      outcome: 'SUCCESS',
+      summary: `Deleted Media Centre item "${existing.title}".`,
+      details: { title: existing.title, wasPublic: existing.is_public },
+    });
+
+    res.json({ deleted: true, requestId });
+  } catch (err) {
+    logError('admin-media-center', 'DELETE_EXCEPTION', err, { requestId, itemId });
+    res.status(500).json({ error: 'Unexpected error deleting media item.', requestId });
   }
 });
 

@@ -53,7 +53,13 @@ export function extractYouTubeEmbedUrl(url: string): string | null {
 export async function uploadPortalMediaFile(
   authFetch: (input: string, init?: RequestInit) => Promise<Response>,
   file: File,
-  bucket: 'announcement-attachments' | 'student-media' | 'payment-receipts',
+  bucket:
+    | 'announcement-attachments'
+    | 'student-media'
+    | 'payment-receipts'
+    | 'course-materials'
+    | 'past-questions',
+  purpose?: 'media-center',
 ): Promise<UploadedMediaRef> {
   const mimeType = file.type || 'application/octet-stream';
 
@@ -65,6 +71,7 @@ export async function uploadPortalMediaFile(
       fileName: file.name,
       mimeType,
       fileSizeBytes: file.size,
+      purpose,
     }),
   });
 
@@ -110,6 +117,9 @@ export async function uploadPortalMediaFile(
   if (file.size <= 4 * 1024 * 1024) {
     const fallbackForm = new FormData();
     fallbackForm.append('bucket', bucket);
+    if (purpose) {
+      fallbackForm.append('purpose', purpose);
+    }
     fallbackForm.append('file', file);
 
     const fbRes = await authFetch('/api/admin/media/upload', {

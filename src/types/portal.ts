@@ -92,12 +92,64 @@ export interface PublicSettings {
   support_office: string;
 }
 
+export interface CourseRecord {
+  id: string;
+  course_code: string;
+  course_title: string;
+  level: number;
+  semester: string;
+  units: number;
+  description: string | null;
+  created_at?: string;
+}
+
+export type CourseMaterialType = 'note' | 'handout' | 'past_question';
+
+export interface CourseMaterialRecord {
+  id: string;
+  course_id: string;
+  title: string;
+  description: string | null;
+  material_type: CourseMaterialType;
+  storage_bucket: string;
+  storage_path: string;
+  file_name: string;
+  file_size_bytes: number;
+  mime_type: string;
+  signed_url: string | null;
+  created_at: string;
+}
+
+export type MediaCenterCategory =
+  | 'events'
+  | 'departmental'
+  | 'orientation'
+  | 'posters'
+  | 'laboratory';
+
+export interface MediaCenterItem {
+  id: string;
+  title: string;
+  description: string | null;
+  category: MediaCenterCategory | string;
+  media_type: 'image' | 'poster' | 'video';
+  storage_bucket: string;
+  storage_path: string;
+  mime_type: string;
+  file_name: string | null;
+  external_media_url: string | null;
+  is_public: boolean;
+  media_signed_url: string | null;
+  created_at: string;
+}
+
 export interface PublicOverview {
   connected: boolean;
   schemaReady: boolean;
   settings: PublicSettings | null;
   announcements: PublicAnnouncement[];
   timetables?: TimetableNoticeRecord[];
+  publicMedia?: MediaCenterItem[];
 }
 
 export interface AuthUser {
@@ -231,15 +283,9 @@ export interface StudentDashboardData {
   student: StudentRecord;
   announcements: PublicAnnouncement[];
   timetables?: TimetableNoticeRecord[];
-  courses: {
-    id: string;
-    course_code: string;
-    course_title: string;
-    level: number;
-    semester: string;
-    units: number;
-    description: string | null;
-  }[];
+  courses: CourseRecord[];
+  courseMaterials?: CourseMaterialRecord[];
+  mediaItems?: MediaCenterItem[];
   support: {
     support_email: string;
     support_office: string;

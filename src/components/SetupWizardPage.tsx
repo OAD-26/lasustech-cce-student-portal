@@ -29,6 +29,7 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
   const [upgradeSqlContent, setUpgradeSqlContent] = useState<string>('');
   const [mediaSqlContent, setMediaSqlContent] = useState<string>('');
   const [receiptSqlContent, setReceiptSqlContent] = useState<string>('');
+  const [coursesMediaSqlContent, setCoursesMediaSqlContent] = useState<string>('');
   const [showSql, setShowSql] = useState(false);
 
   const [username, setUsername] = useState('');
@@ -49,12 +50,13 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
     setChecking(true);
     setStatusError(null);
     try {
-      const [statusRes, sql001Res, sql003Res, sql004Res, sql005Res] = await Promise.all([
+      const [statusRes, sql001Res, sql003Res, sql004Res, sql005Res, sql006Res] = await Promise.all([
         authFetch('/api/setup/status'),
         authFetch('/api/setup/migration-sql'),
         authFetch('/api/setup/migration-sql?file=003'),
         authFetch('/api/setup/migration-sql?file=004'),
         authFetch('/api/setup/migration-sql?file=005'),
+        authFetch('/api/setup/migration-sql?file=006'),
       ]);
 
       const parsedStatus = await readApiResponse<SetupStatus>(statusRes);
@@ -82,6 +84,11 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
       const parsed005 = await readApiResponse<{ sql?: string }>(sql005Res);
       if (parsed005.ok && parsed005.data?.sql) {
         setReceiptSqlContent(parsed005.data.sql);
+      }
+
+      const parsed006 = await readApiResponse<{ sql?: string }>(sql006Res);
+      if (parsed006.ok && parsed006.data?.sql) {
+        setCoursesMediaSqlContent(parsed006.data.sql);
       }
     } catch (err) {
       logClientError('admin-setup', 'LOAD_SETUP_STATUS_FAILED', err, {
@@ -359,6 +366,18 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
                 >
                   <Copy className="h-3.5 w-3.5" />
                   Copy Payment Receipts SQL (005)
+                </button>
+              )}
+              {coursesMediaSqlContent && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopySql(coursesMediaSqlContent, 'Courses & Media Centre SQL (006)')
+                  }
+                  className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#0B1F3A] bg-white px-4 text-xs font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy Courses &amp; Media Centre SQL (006)
                 </button>
               )}
               <button

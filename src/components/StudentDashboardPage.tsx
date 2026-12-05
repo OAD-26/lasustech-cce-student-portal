@@ -1,23 +1,37 @@
 import {
   BookOpen,
   Calendar,
+  ExternalLink,
   FileText,
   GraduationCap,
   HelpCircle,
   Image as ImageIcon,
   Info,
+  Lock,
   LogOut,
   Megaphone,
   Menu,
+  Search,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
-import type { PortalRoute, StudentDashboardData } from '../types/portal.ts';
+import type {
+  CourseMaterialType,
+  MediaCenterCategory,
+  PortalRoute,
+  StudentDashboardData,
+} from '../types/portal.ts';
 import { logClientError, readApiResponse } from '../utils/api.ts';
+import { formatMaterialTypeLabel } from './AdminCoursesMaterialsPanel.tsx';
+import { formatMediaCategoryLabel } from './AdminMediaCenterPanel.tsx';
 import { formatScheduleTypeLabel } from './AdminTimetablesPanel.tsx';
-import { AnnouncementMediaPreview, TimetableAttachmentPreview } from './MediaPreview.tsx';
+import {
+  AnnouncementMediaPreview,
+  TimetableAttachmentPreview,
+  isSafeHttpUrl,
+} from './MediaPreview.tsx';
 
 interface StudentDashboardPageProps {
   onNavigate: (route: PortalRoute) => void;
@@ -35,6 +49,13 @@ type StudentSection =
   | 'academic-info'
   | 'support';
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) {
   const { user, authFetch, signOut } = useAuth();
   const { showToast } = useToast();
@@ -44,6 +65,11 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
   const [data, setData] = useState<StudentDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Course materials & media filters
+  const [selectedCourseId, setSelectedCourseId] = useState<string>('ALL');
+  const [materialSearch, setMaterialSearch] = useState('');
+  const [mediaCategoryFilter, setMediaCategoryFilter] = useState<'ALL' | MediaCenterCategory>('ALL');
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -82,6 +108,22 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
     onNavigate('home');
   };
 
+  const courses = useMemo(() => data?.courses || [], [data?.courses]);
+  const allMaterials = useMemo(() => data?.courseMaterials || [], [data?.courseMaterials]);
+  const mediaItems = useMemo(() => data?.mediaItems || [], [data?.mediaItems]);
+
+  const materialCountByCourse = useMemo(() => {
+    const map = new Map<string, { notes: number; handouts: number; pastQuestions: number }>();
+    for (const m of allMaterials) {
+      const curr = map.get(m.course_id) || { notes: 0, handouts: 0, pastQuestions: 0 };
+      if (m.material_type === 'note') curr.notes += 1;
+      else if (m.material_type === 'handout') curr.handouts += 1;
+      else if (m.material_type === 'past_question') curr.pastQuestions += 1;
+      map.set(m.course_id, curr);
+    }
+    return map;
+  }, [allMaterials]);
+
   if (!user || user.role !== 'student') {
     return null;
   }
@@ -100,6 +142,179 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
   ];
 
   const profile = data?.student;
+
+  const renderMaterialSection = (targetType: CourseMaterialType, emptyNoun: string) => {
+    if (loading) {
+      return (
+        <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+          Loading protected {emptyNoun}...
+        </div>
+      );
+    }
+
+    const q = materialSearch.trim().toLowerCase();
+    const visibleCourses = courses.filter((course) => {
+      if (selectedCourseId !== 'ALL' && course.id !== selectedCourseId) return false;
+      if (!q) return true;
+      const matchesCourse =
+        course.course_code.toLowerCase().includes(q) ||
+        course.course_title.toLowerCase().includes(q);
+      const matchesFiles = allMaterials.some(
+        (m) =>
+          m.course_id === course.id &&
+          m.material_type === targetType &&
+          (m.title.toLowerCase().includes(q) ||
+            m.file_name.toLowerCase().includes(q) ||
+            (m.description || '').toLowerCase().includes(q)),
+      );
+      return matchesCourse || matchesFiles;
+    });
+
+    const totalMatching = allMaterials.filter((m) => m.material_type === targetType).length;
+
+    return (
+      <div className="space-y-4">
+        {/* Filter Toolbar */}
+        <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <Lock className="h-4 w-4 text-[#A87E15]" />
+            <span>
+              Showing <strong className="text-[#0B1F3A] tabular-nums">{totalMatching}</strong>{' '}
+              protected {emptyNoun} across{' '}
+              <strong className="text-[#0B1F3A] tabular-nums">{courses.length}</strong> courses
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="search"
+                value={materialSearch}
+                onChange={(e) => setMaterialSearch(e.target.value)}
+                placeholder="Search course or file..."
+                className="h-9 w-48 rounded-lg border border-slate-300 pl-8 pr-3 text-xs focus:border-[#0B1F3A] focus:outline-none"
+              />
+            </div>
+            <select
+              aria-label="Filter by course"
+              value={selectedCourseId}
+              onChange={(e) => setSelectedCourseId(e.target.value)}
+              className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-700"
+            >
+              <option value="ALL">All Courses ({courses.length})</option>
+              {courses.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.course_code} — {c.course_title}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {visibleCourses.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+            No courses match your search filter.
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {visibleCourses.map((course) => {
+              const items = allMaterials.filter((m) => {
+                if (m.course_id !== course.id || m.material_type !== targetType) return false;
+                if (
+                  q &&
+                  !course.course_code.toLowerCase().includes(q) &&
+                  !course.course_title.toLowerCase().includes(q)
+                ) {
+                  return (
+                    m.title.toLowerCase().includes(q) ||
+                    m.file_name.toLowerCase().includes(q) ||
+                    (m.description || '').toLowerCase().includes(q)
+                  );
+                }
+                return true;
+              });
+
+              return (
+                <section
+                  key={course.id}
+                  className="rounded-xl border border-slate-200 bg-white p-5"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-100 pb-3">
+                    <div>
+                      <p className="font-mono text-xs font-bold text-[#A87E15]">
+                        {course.course_code} · {course.units} Units · {course.semester}
+                      </p>
+                      <h2 className="mt-0.5 font-display text-base font-semibold text-[#0B1F3A]">
+                        {course.course_title}
+                      </h2>
+                    </div>
+                    <span className="text-xs font-medium text-slate-500 tabular-nums">
+                      {items.length} {items.length === 1 ? 'File' : 'Files'}
+                    </span>
+                  </div>
+
+                  {items.length === 0 ? (
+                    <p className="mt-3 text-xs text-slate-400">
+                      No {emptyNoun} uploaded under {course.course_code} yet.
+                    </p>
+                  ) : (
+                    <div className="mt-3 divide-y divide-slate-200 rounded-lg border border-slate-200 bg-slate-50/70">
+                      {items.map((mat) => (
+                        <div
+                          key={mat.id}
+                          className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                              <span className="font-semibold text-[#A87E15]">
+                                {formatMaterialTypeLabel(mat.material_type)}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono">{mat.file_name}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="tabular-nums">{formatBytes(mat.file_size_bytes)}</span>
+                              <span aria-hidden="true">·</span>
+                              <time dateTime={mat.created_at} className="tabular-nums">
+                                {new Date(mat.created_at).toLocaleDateString('en-NG', {
+                                  year: 'numeric',
+                                  month: 'short',
+                                  day: 'numeric',
+                                })}
+                              </time>
+                            </div>
+                            <p className="mt-1 text-sm font-medium text-[#0B1F3A]">{mat.title}</p>
+                            {mat.description && (
+                              <p className="mt-0.5 text-xs text-slate-600">{mat.description}</p>
+                            )}
+                          </div>
+
+                          {isSafeHttpUrl(mat.signed_url) ? (
+                            <a
+                              href={mat.signed_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 text-xs font-semibold text-white hover:bg-[#132E53] whitespace-nowrap"
+                            >
+                              <FileText className="h-3.5 w-3.5" />
+                              Open / Download
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          ) : (
+                            <span className="text-xs text-slate-400">Link temporarily unavailable</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-slate-50">
@@ -373,19 +588,165 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
             </div>
           )}
 
+          {section === 'materials' && renderMaterialSection('note', 'lecture notes')}
+          {section === 'past-questions' && renderMaterialSection('past_question', 'past questions')}
+          {section === 'handouts' && renderMaterialSection('handout', 'handouts & lab manuals')}
+
+          {section === 'media' && (
+            <div className="space-y-4">
+              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-[#0B1F3A]">
+                    Verified Departmental Events, Posters &amp; Orientation Media
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Served via private student storage links exclusively for verified cohort members.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+                  {(
+                    [
+                      { id: 'ALL', label: 'All' },
+                      { id: 'events', label: 'Events' },
+                      { id: 'posters', label: 'Posters' },
+                      { id: 'orientation', label: 'Orientation' },
+                      { id: 'laboratory', label: 'Lab' },
+                      { id: 'departmental', label: 'Departmental' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setMediaCategoryFilter(tab.id)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        mediaCategoryFilter === tab.id
+                          ? 'bg-white text-[#0B1F3A] shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {loading ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+                  Loading Departmental Media Centre...
+                </div>
+              ) : (() => {
+                  const visibleMedia = mediaItems.filter(
+                    (m) => mediaCategoryFilter === 'ALL' || m.category === mediaCategoryFilter,
+                  );
+                  if (visibleMedia.length === 0) {
+                    return (
+                      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                        No departmental photos, posters, or orientation videos have been published in
+                        this category yet.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+                      {visibleMedia.map((item) => {
+                        const previewUrl = item.media_signed_url || item.external_media_url;
+                        const isPdfPoster = item.mime_type === 'application/pdf';
+                        return (
+                          <article
+                            key={item.id}
+                            className="rounded-xl border border-slate-200 bg-white p-5"
+                          >
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                              <span className="font-semibold text-[#A87E15]">
+                                {formatMediaCategoryLabel(item.category)}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="capitalize">{item.media_type}</span>
+                              <span aria-hidden="true">·</span>
+                              <time dateTime={item.created_at} className="tabular-nums">
+                                {new Date(item.created_at).toLocaleDateString('en-NG', {
+                                  year: 'numeric',
+                                  month: 'short',
+                                  day: 'numeric',
+                                })}
+                              </time>
+                            </div>
+                            <h3 className="mt-2 font-display text-base font-semibold text-[#0B1F3A]">
+                              {item.title}
+                            </h3>
+                            {item.description && (
+                              <p className="mt-1 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                                {item.description}
+                              </p>
+                            )}
+                            {isPdfPoster ? (
+                              <TimetableAttachmentPreview
+                                url={previewUrl}
+                                mimeType={item.mime_type}
+                                fileName={item.file_name || `${item.title}.pdf`}
+                                title={item.title}
+                              />
+                            ) : (
+                              <AnnouncementMediaPreview
+                                mediaType={item.media_type === 'video' ? 'video' : 'image'}
+                                mediaUrl={previewUrl}
+                                title={item.title}
+                                fileName={item.file_name}
+                              />
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+            </div>
+          )}
+
           {section === 'academic-info' && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              {(data?.courses || []).map((course) => (
-                <div key={course.id} className="rounded-xl border border-slate-200 bg-white p-5">
-                  <p className="font-mono text-xs font-semibold text-[#A87E15]">
-                    {course.course_code} · {course.units} Units
-                  </p>
-                  <h3 className="mt-1 font-display text-base font-semibold text-[#0B1F3A]">
-                    {course.course_title}
-                  </h3>
-                  <p className="mt-2 text-sm text-slate-600">{course.description}</p>
-                </div>
-              ))}
+              {courses.map((course) => {
+                const counts = materialCountByCourse.get(course.id) || {
+                  notes: 0,
+                  handouts: 0,
+                  pastQuestions: 0,
+                };
+                return (
+                  <div
+                    key={course.id}
+                    className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5"
+                  >
+                    <div>
+                      <p className="font-mono text-xs font-semibold text-[#A87E15]">
+                        {course.course_code} · {course.units} Units · {course.semester}
+                      </p>
+                      <h3 className="mt-1 font-display text-base font-semibold text-[#0B1F3A]">
+                        {course.course_title}
+                      </h3>
+                      {course.description && (
+                        <p className="mt-2 text-sm text-slate-600">{course.description}</p>
+                      )}
+                    </div>
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                      <p className="text-xs text-slate-500 tabular-nums">
+                        {counts.notes} Notes · {counts.handouts} Handouts · {counts.pastQuestions}{' '}
+                        Past Qs
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCourseId(course.id);
+                          setSection('materials');
+                        }}
+                        className="text-xs font-semibold text-[#0B1F3A] hover:underline"
+                      >
+                        Browse Materials →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -408,23 +769,6 @@ export function StudentDashboardPage({ onNavigate }: StudentDashboardPageProps) 
               </p>
             </div>
           )}
-
-          {section !== 'announcements' &&
-            section !== 'lecture-timetable' &&
-            section !== 'practical-timetable' &&
-            section !== 'university-notices' &&
-            section !== 'academic-info' &&
-            section !== 'support' && (
-              <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
-                <p className="font-display text-base font-semibold text-[#0B1F3A]">
-                  Scheduled for Phase 4
-                </p>
-                <p className="mt-2 text-sm text-slate-600">
-                  Your account is verified and active. Course materials, past questions, and the
-                  media library will appear here as Phase 4 is rolled out.
-                </p>
-              </div>
-            )}
         </main>
       </div>
     </div>
