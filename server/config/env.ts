@@ -82,6 +82,9 @@ export function getEnvStatus(): EnvStatus {
   if (!cfg.supabaseServiceRoleKey) {
     missingVars.push('SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY)');
   }
+  if (!cfg.codePepperConfigured && (cfg.nodeEnv === 'production' || Boolean(process.env.VERCEL))) {
+    missingVars.push('CODE_PEPPER');
+  }
 
   const runtimeSource = process.env.VERCEL
     ? 'Vercel Serverless Environment Variables (process.env)'

@@ -23,7 +23,15 @@ import {
 const router = Router();
 
 // Enforce authenticated database-assigned administrator access on ALL setup endpoints
-router.use(requireAdmin);
+// First-admin bootstrap must be reachable before any admin exists; the handler itself
+// enforces the zero-admin check and the optional ADMIN_BOOTSTRAP_KEY.
+router.use((req, res, next) => {
+  if (req.method === 'POST' && req.path === '/bootstrap-admin') {
+    next();
+    return;
+  }
+  return requireAdmin(req as AuthenticatedRequest, res, next);
+});
 
 function safeCompare(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -255,7 +263,9 @@ router.get('/migration-sql', async (req: AuthenticatedRequest, res: Response) =>
           ? '004_announcements_media_and_timetables.sql'
           : fileParam === '003'
             ? '003_matric_and_admin_auth.sql'
-            : '001_initial_schema.sql';
+            : fileParam === '002'
+              ? '002_activation_code_enhancements.sql'
+              : '001_initial_schema.sql';
   const migrationsDir = path.resolve(process.cwd(), 'supabase', 'migrations');
   const sqlPath = path.resolve(migrationsDir, requested);
 
@@ -506,7 +516,7 @@ router.post('/bootstrap-admin', authRateLimiter, async (req: AuthenticatedReques
           internalAdminEmail,
         });
         const { data: userList } = await supabase.auth.admin.listUsers({ page: 1, perPage: 200 });
-        const orphan = userList?.users?.find(
+        const orphan = (userList?.users as Array<{ id: string; email?: string }> | undefined)?.find(
           (u) => (u.email || '').toLowerCase() === internalAdminEmail.toLowerCase(),
         );
         if (orphan) {

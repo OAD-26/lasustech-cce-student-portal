@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './server/app.ts';
 import { getEnvConfig } from './server/config/env.ts';
 
@@ -14,6 +13,7 @@ async function startServer() {
   const distPath = path.resolve(process.cwd(), 'dist');
 
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

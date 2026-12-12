@@ -1,5 +1,5 @@
 import { ExternalLink, FileText, Film, Image as ImageIcon } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { readApiResponse } from '../utils/api.ts';
 
 export interface UploadedMediaRef {
@@ -110,7 +110,11 @@ export async function uploadPortalMediaFile(
         mediaKind,
       };
     }
-  } catch {
+    throw new Error(`Direct storage upload failed (HTTP ${putRes.status}).`);
+  } catch (directErr) {
+    if (file.size > 4 * 1024 * 1024 && directErr instanceof Error && directErr.message.startsWith('Direct storage upload')) {
+      throw directErr;
+    }
     // Fall back to direct server multipart upload below for <= 4 MB files
   }
 
@@ -155,6 +159,7 @@ export function AnnouncementMediaPreview({
   compact = false,
 }: AnnouncementMediaPreviewProps) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [mediaUrl]);
 
   if (mediaType === 'none' || !isSafeHttpUrl(mediaUrl)) {
     return null;
@@ -259,6 +264,7 @@ export function TimetableAttachmentPreview({
   title,
 }: AttachmentLinkProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => setImgFailed(false), [url]);
 
   if (!isSafeHttpUrl(url)) return null;
 

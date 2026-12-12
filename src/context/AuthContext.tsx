@@ -121,7 +121,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (accessToken) {
         headers.set('Authorization', `Bearer ${accessToken}`);
       }
-      return fetch(input, { ...init, headers });
+      const res = await fetch(input, { ...init, headers });
+      // Expired/invalid session: drop local auth state so the UI returns to login
+      if (res.status === 401 && accessToken) {
+        setAccessToken(null);
+        setUser(null);
+        setStudent(null);
+      }
+      return res;
     },
     [accessToken],
   );

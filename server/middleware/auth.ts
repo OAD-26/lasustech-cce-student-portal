@@ -156,7 +156,7 @@ export async function requireAdmin(
         path: req.originalUrl || req.path,
         ip: getClientIp(req),
       });
-      res.status(401).json({ error: 'Administrator access is required.', requestId });
+      res.status(403).json({ error: 'Administrator access is required.', requestId });
       return;
     }
     next();
@@ -179,7 +179,7 @@ export async function requireStudent(
         path: req.originalUrl || req.path,
         ip: getClientIp(req),
       });
-      res.status(401).json({ error: 'Student access is required.', requestId });
+      res.status(403).json({ error: 'Student access is required.', requestId });
       return;
     }
     next();
