@@ -25,6 +25,8 @@ export interface SetupStatus {
   needsUpgradeMigration?: boolean;
   needsMediaUpgradeMigration?: boolean;
   hasAdmin: boolean;
+  publicAuthKeyHealthy?: boolean;
+  publicAuthKeyError?: string | null;
   env: EnvStatus;
   message: string;
 }
@@ -276,6 +278,8 @@ export interface AdminOverview {
   settings: PortalSettingsRecord | null;
   auditLogs: AuditLogRecord[];
   codePepperConfigured?: boolean;
+  publicAuthKeyHealthy?: boolean;
+  publicAuthKeyError?: string | null;
   mediaSchemaUpgraded?: boolean;
 }
 

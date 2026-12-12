@@ -66,6 +66,7 @@ export function AdminCoursesMaterialsPanel({
   const [editTitle, setEditTitle] = useState('');
   const [editUnits, setEditUnits] = useState('2');
   const [editSemester, setEditSemester] = useState('First Semester');
+  const [editLevel, setEditLevel] = useState('100');
   const [editDesc, setEditDesc] = useState('');
   const [savingCourseId, setSavingCourseId] = useState<string | null>(null);
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<string | null>(null);
@@ -172,6 +173,7 @@ export function AdminCoursesMaterialsPanel({
     setEditTitle(course.course_title);
     setEditUnits(String(course.units ?? 2));
     setEditSemester(course.semester || 'First Semester');
+    setEditLevel(String(course.level || 100));
     setEditDesc(course.description || '');
     setConfirmDeleteCourseId(null);
   };
@@ -192,6 +194,7 @@ export function AdminCoursesMaterialsPanel({
           courseTitle: editTitle.trim(),
           units: Number(editUnits),
           semester: editSemester.trim() || 'First Semester',
+          level: Number(editLevel) || 100,
           description: editDesc.trim() || null,
         }),
       });
@@ -542,7 +545,9 @@ export function AdminCoursesMaterialsPanel({
                 className="mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm focus:border-[#0B1F3A] focus:outline-none"
               >
                 {courses.length === 0 ? (
-                  <option value="">Loading courses...</option>
+                  <option value="">
+                    {loading ? 'Loading courses...' : 'No courses available — add a course first'}
+                  </option>
                 ) : (
                   courses.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -809,7 +814,7 @@ export function AdminCoursesMaterialsPanel({
                         </div>
                       </div>
 
-                      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
                         <div>
                           <label className="block text-[11px] font-semibold text-slate-700">
                             Semester
@@ -821,6 +826,19 @@ export function AdminCoursesMaterialsPanel({
                           >
                             <option value="First Semester">First Semester</option>
                             <option value="Second Semester">Second Semester</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Level (100L active)
+                          </label>
+                          <select
+                            value={editLevel}
+                            onChange={(e) => setEditLevel(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          >
+                            <option value="100">100 Level</option>
+                            <option value="200">200 Level</option>
                           </select>
                         </div>
                         <div className="sm:col-span-2">
@@ -859,6 +877,10 @@ export function AdminCoursesMaterialsPanel({
                           <span className="tabular-nums">{course.units} Units</span>
                           <span aria-hidden="true">·</span>
                           <span>{course.semester}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className={course.level !== 100 ? 'font-semibold text-amber-700' : ''}>
+                            {course.level}L{course.level !== 100 ? ' (Hidden from 100L portal)' : ''}
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-semibold text-[#A87E15] tabular-nums">
                             {totalCount} {totalCount === 1 ? 'File' : 'Files'}

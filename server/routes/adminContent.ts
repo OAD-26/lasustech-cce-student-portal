@@ -1002,7 +1002,20 @@ router.patch('/timetables/:id', async (req: AuthenticatedRequest, res: Response)
   }
 
   const itemId = req.params.id;
-  const { isPublic, notes, venue, dayOfWeek, startTime, endTime } = req.body || {};
+  const {
+    scheduleType,
+    title,
+    courseCode,
+    courseTitle,
+    lecturerName,
+    specificDate,
+    isPublic,
+    notes,
+    venue,
+    dayOfWeek,
+    startTime,
+    endTime,
+  } = req.body || {};
 
   try {
     const { items } = await fetchTimetableNotices(supabase, { publicOnly: false, limit: 250 });
@@ -1012,17 +1025,63 @@ router.patch('/timetables/:id', async (req: AuthenticatedRequest, res: Response)
       return;
     }
 
+    const nextType: TimetableScheduleType = VALID_SCHEDULE_TYPES.has(scheduleType)
+      ? scheduleType
+      : existing.schedule_type;
+    const nextTitle =
+      title !== undefined
+        ? typeof title === 'string' && title.trim()
+          ? title.trim()
+          : null
+        : existing.title;
+    const nextCourseCode =
+      typeof courseCode === 'string' && courseCode.trim()
+        ? courseCode.trim().toUpperCase()
+        : existing.course_code;
+    const nextCourseTitle =
+      typeof courseTitle === 'string' && courseTitle.trim()
+        ? courseTitle.trim()
+        : existing.course_title;
+    const nextLecturer =
+      typeof lecturerName === 'string' && lecturerName.trim()
+        ? lecturerName.trim()
+        : existing.lecturer_name;
+    const nextDate =
+      specificDate !== undefined
+        ? typeof specificDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(specificDate.trim())
+          ? specificDate.trim()
+          : null
+        : existing.specific_date;
+    const nextIsPublic = typeof isPublic === 'boolean' ? isPublic : existing.is_public;
+    const nextNotes =
+      notes !== undefined
+        ? typeof notes === 'string' && notes.trim()
+          ? notes.trim()
+          : null
+        : existing.notes;
+    const nextVenue = typeof venue === 'string' && venue.trim() ? venue.trim() : existing.venue;
+    const nextDay =
+      typeof dayOfWeek === 'string' && dayOfWeek.trim() ? dayOfWeek.trim() : existing.day_of_week;
+    const nextStart =
+      typeof startTime === 'string' && startTime.trim() ? startTime.trim() : existing.start_time;
+    const nextEnd =
+      typeof endTime === 'string' && endTime.trim() ? endTime.trim() : existing.end_time;
+
     if (existing.storageSource === 'companion') {
       const updatedMeta = {
         ...existing,
-        is_public: typeof isPublic === 'boolean' ? isPublic : existing.is_public,
-        notes: typeof notes === 'string' ? notes.trim() || null : existing.notes,
-        venue: typeof venue === 'string' && venue.trim() ? venue.trim() : existing.venue,
-        day_of_week:
-          typeof dayOfWeek === 'string' && dayOfWeek.trim() ? dayOfWeek.trim() : existing.day_of_week,
-        start_time:
-          typeof startTime === 'string' && startTime.trim() ? startTime.trim() : existing.start_time,
-        end_time: typeof endTime === 'string' && endTime.trim() ? endTime.trim() : existing.end_time,
+        schedule_type: nextType,
+        title: nextTitle,
+        course_code: nextCourseCode,
+        course_title: nextCourseTitle,
+        lecturer_name: nextLecturer,
+        specific_date: nextDate,
+        is_public: nextIsPublic,
+        notes: nextNotes,
+        venue: nextVenue,
+        day_of_week: nextDay,
+        start_time: nextStart,
+        end_time: nextEnd,
       };
       const { error } = await supabase
         .from('media_items')
@@ -1034,13 +1093,21 @@ router.patch('/timetables/:id', async (req: AuthenticatedRequest, res: Response)
         return;
       }
     } else {
-      const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-      if (typeof isPublic === 'boolean') updates.is_public = isPublic;
-      if (typeof notes === 'string') updates.notes = notes.trim() || null;
-      if (typeof venue === 'string' && venue.trim()) updates.venue = venue.trim();
-      if (typeof dayOfWeek === 'string' && dayOfWeek.trim()) updates.day_of_week = dayOfWeek.trim();
-      if (typeof startTime === 'string' && startTime.trim()) updates.start_time = startTime.trim();
-      if (typeof endTime === 'string' && endTime.trim()) updates.end_time = endTime.trim();
+      const updates: Record<string, unknown> = {
+        updated_at: new Date().toISOString(),
+        schedule_type: nextType,
+        title: nextTitle,
+        course_code: nextCourseCode,
+        course_title: nextCourseTitle,
+        lecturer_name: nextLecturer,
+        specific_date: nextDate,
+        is_public: nextIsPublic,
+        notes: nextNotes,
+        venue: nextVenue,
+        day_of_week: nextDay,
+        start_time: nextStart,
+        end_time: nextEnd,
+      };
 
       const updateRes = await supabase
         .from('timetables')
@@ -1051,6 +1118,10 @@ router.patch('/timetables/:id', async (req: AuthenticatedRequest, res: Response)
 
       if (updateRes.error && isSchemaUpgradeMissingError(updateRes.error)) {
         delete updates.is_public;
+        delete updates.title;
+        if (nextType !== 'lecture' && nextType !== 'practical') {
+          updates.schedule_type = existing.schedule_type;
+        }
         const baseUpdate = await supabase.from('timetables').update(updates).eq('id', itemId);
         if (baseUpdate.error) {
           res.status(400).json({ error: baseUpdate.error.message, requestId });
@@ -1069,7 +1140,7 @@ router.patch('/timetables/:id', async (req: AuthenticatedRequest, res: Response)
               .eq('id', comp.id);
           } else {
             await supabase.from('media_items').insert({
-              title: existing.course_title,
+              title: nextCourseTitle,
               description: JSON.stringify({ is_public: isPublic }),
               category: `timetable:${itemId}`,
               media_type: 'poster',

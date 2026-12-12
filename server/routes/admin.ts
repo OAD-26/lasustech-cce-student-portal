@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { getEnvConfig } from '../config/env.ts';
-import { getSupabaseAdmin } from '../config/supabase.ts';
+import { checkSupabasePublicKeyHealth, getSupabaseAdmin } from '../config/supabase.ts';
 import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth.ts';
 import {
   ADMIN_MATRIC_NUMBER,
@@ -206,7 +206,10 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       }
     }
 
-    const mediaSchemaUpgraded = await checkMediaSchemaUpgraded(supabase);
+    const [mediaSchemaUpgraded, publicKeyHealth] = await Promise.all([
+      checkMediaSchemaUpgraded(supabase),
+      checkSupabasePublicKeyHealth(false),
+    ]);
 
     res.json({
       stats: {
@@ -222,6 +225,8 @@ router.get('/overview', async (req: AuthenticatedRequest, res: Response) => {
       settings: settingsRes.data || null,
       auditLogs: auditLogsRes.data || [],
       codePepperConfigured: getEnvConfig().codePepperConfigured,
+      publicAuthKeyHealthy: publicKeyHealth.healthy,
+      publicAuthKeyError: publicKeyHealth.error,
       mediaSchemaUpgraded,
     });
   } catch (err) {
@@ -1484,16 +1489,16 @@ router.post('/students/:id/activation-code', async (req: AuthenticatedRequest, r
   }
 
   const envCfg = getEnvConfig();
-  if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+  if (!envCfg.codePepperConfigured) {
     logError(
       'admin-activation-code',
-      'CODE_PEPPER_MISSING_ON_VERCEL',
-      new Error('CODE_PEPPER is not set in Vercel environment variables'),
-      { requestId, adminId: req.authUser.id, studentId: req.params.id },
+      'CODE_PEPPER_NOT_CONFIGURED',
+      new Error('CODE_PEPPER is not set in server environment variables'),
+      { requestId, adminId: req.authUser.id, studentId: req.params.id, vercel: Boolean(process.env.VERCEL) },
     );
     res.status(503).json({
       error:
-        'CODE_PEPPER is not configured in Vercel Environment Variables. Add a fixed secret as CODE_PEPPER in Vercel → Settings → Environment Variables and redeploy before issuing activation codes.',
+        'CODE_PEPPER is not configured in server environment variables. Set a persistent secret as CODE_PEPPER in AI Studio Secrets and Vercel Environment Variables, restart/redeploy, and then generate activation codes.',
       requestId,
     });
     return;
@@ -1623,6 +1628,9 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
 
   const studentId = req.params.id;
   const replace = req.body?.replace === true;
+  const rawCodeType = typeof req.body?.codeType === 'string' ? req.body.codeType.toUpperCase() : 'ACTIVATION';
+  const targetCodeType: 'ACTIVATION' | 'RECOVERY' | 'ALL' =
+    rawCodeType === 'RECOVERY' || rawCodeType === 'ALL' ? rawCodeType : 'ACTIVATION';
 
   try {
     const { data: student, error: studentErr } = await supabase
@@ -1646,34 +1654,42 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
     }
 
     const nowIso = new Date().toISOString();
-    const { data: revokedRows, error: revokeErr } = await supabase
+    let revokeQuery = supabase
       .from('activation_codes')
       .update({ revoked_at: nowIso })
       .eq('student_id', studentId)
-      .eq('code_type', 'ACTIVATION')
       .is('used_at', null)
-      .is('revoked_at', null)
-      .select('id');
+      .is('revoked_at', null);
+
+    if (targetCodeType === 'ALL') {
+      revokeQuery = revokeQuery.in('code_type', ['ACTIVATION', 'RECOVERY']);
+    } else {
+      revokeQuery = revokeQuery.eq('code_type', targetCodeType);
+    }
+
+    const { data: revokedRows, error: revokeErr } = await revokeQuery.select('id');
 
     if (revokeErr) {
       logError('admin-activation-code-revoke', 'REVOKE_FAILED', revokeErr, {
         requestId,
         studentId,
+        targetCodeType,
       });
-      res.status(500).json({ error: 'Unable to revoke existing activation code.', requestId });
+      res.status(500).json({ error: 'Unable to revoke existing code.', requestId });
       return;
     }
 
     await writeDetailedAuditLog(supabase, {
       req,
       actorId: req.authUser.id,
-      action: 'ACTIVATION_CODE_REVOKED',
+      action: targetCodeType === 'RECOVERY' ? 'RECOVERY_CODE_REVOKED' : 'ACTIVATION_CODE_REVOKED',
       targetType: 'student',
       targetId: studentId,
       outcome: 'REVOKED',
-      summary: `Revoked ${revokedRows?.length || 0} unused activation code(s) for ${student.first_name} ${student.surname} (${student.matric_number}).`,
+      summary: `Revoked ${revokedRows?.length || 0} unused ${targetCodeType.toLowerCase()} code(s) for ${student.first_name} ${student.surname} (${student.matric_number}).`,
       details: {
         matric_number: student.matric_number,
+        codeType: targetCodeType,
         revokedCount: revokedRows?.length || 0,
         replaced: replace,
       },
@@ -1688,33 +1704,44 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
       return;
     }
 
-    if (student.payment_status !== 'PAID') {
-      res.status(400).json({
-        error: 'Previous code revoked, but replacement requires approved PAID class dues.',
-        requestId,
-      });
-      return;
-    }
+    const replacementType: 'ACTIVATION' | 'RECOVERY' =
+      targetCodeType === 'RECOVERY' ? 'RECOVERY' : 'ACTIVATION';
 
-    if (student.activation_status === 'ACTIVATED') {
+    if (replacementType === 'ACTIVATION') {
+      if (student.payment_status !== 'PAID') {
+        res.status(400).json({
+          error: 'Previous code revoked, but replacement requires approved PAID class dues.',
+          requestId,
+        });
+        return;
+      }
+
+      if (student.activation_status === 'ACTIVATED') {
+        res.status(400).json({
+          error: 'Cannot issue activation replacement because account is already activated.',
+          requestId,
+        });
+        return;
+      }
+    } else if (student.activation_status !== 'ACTIVATED') {
       res.status(400).json({
-        error: 'Cannot issue activation replacement because account is already activated.',
+        error: 'Previous code revoked, but recovery replacement requires an already-activated student.',
         requestId,
       });
       return;
     }
 
     const envCfg = getEnvConfig();
-    if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+    if (!envCfg.codePepperConfigured) {
       logError(
         'admin-activation-code-revoke',
-        'CODE_PEPPER_MISSING_ON_VERCEL',
-        new Error('CODE_PEPPER is not set in Vercel environment variables'),
-        { requestId, adminId: req.authUser.id, studentId },
+        'CODE_PEPPER_NOT_CONFIGURED',
+        new Error('CODE_PEPPER is not set in server environment variables'),
+        { requestId, adminId: req.authUser.id, studentId, vercel: Boolean(process.env.VERCEL) },
       );
       res.status(503).json({
         error:
-          'Previous code revoked, but a replacement code cannot be generated until CODE_PEPPER is configured in Vercel Environment Variables and redeployed.',
+          'Previous code revoked, but a replacement code cannot be generated until CODE_PEPPER is configured in AI Studio Secrets and Vercel Environment Variables and restarted/redeployed.',
         requestId,
       });
       return;
@@ -1722,7 +1749,7 @@ router.post('/students/:id/activation-code/revoke', async (req: AuthenticatedReq
 
     const generated = await insertUniqueActivationCode(
       studentId,
-      'ACTIVATION',
+      replacementType,
       req.authUser.id,
       requestId,
     );
@@ -1776,16 +1803,16 @@ router.post('/students/:id/recovery-code', async (req: AuthenticatedRequest, res
   }
 
   const envCfg = getEnvConfig();
-  if (process.env.VERCEL && !envCfg.codePepperConfigured) {
+  if (!envCfg.codePepperConfigured) {
     logError(
       'admin-recovery-code',
-      'CODE_PEPPER_MISSING_ON_VERCEL',
-      new Error('CODE_PEPPER is not set in Vercel environment variables'),
-      { requestId, adminId: req.authUser.id, studentId: req.params.id },
+      'CODE_PEPPER_NOT_CONFIGURED',
+      new Error('CODE_PEPPER is not set in server environment variables'),
+      { requestId, adminId: req.authUser.id, studentId: req.params.id, vercel: Boolean(process.env.VERCEL) },
     );
     res.status(503).json({
       error:
-        'CODE_PEPPER is not configured in Vercel Environment Variables. Add CODE_PEPPER in Vercel → Settings → Environment Variables and redeploy before issuing recovery codes.',
+        'CODE_PEPPER is not configured in server environment variables. Add a persistent secret as CODE_PEPPER in AI Studio Secrets and Vercel Environment Variables, restart/redeploy, and then generate recovery codes.',
       requestId,
     });
     return;
@@ -1869,6 +1896,74 @@ router.post('/students/:id/recovery-code', async (req: AuthenticatedRequest, res
       error: err instanceof Error ? err.message : 'Unable to generate recovery code.',
       requestId,
     });
+  }
+});
+
+router.post('/codes/revoke-all-unused', async (req: AuthenticatedRequest, res: Response) => {
+  const requestId = getRequestId(req);
+  const supabase = getSupabaseAdmin();
+  if (!supabase || !req.authUser) {
+    res.status(500).json({ error: 'Database is not connected.', requestId });
+    return;
+  }
+
+  try {
+    const nowIso = new Date().toISOString();
+    const { data: revokedRows, error } = await supabase
+      .from('activation_codes')
+      .update({ revoked_at: nowIso })
+      .is('used_at', null)
+      .is('revoked_at', null)
+      .select('id, code_type');
+
+    if (error) {
+      logError('admin-codes-bulk-revoke', 'REVOKE_ALL_FAILED', error, {
+        requestId,
+        adminId: req.authUser.id,
+      });
+      res.status(500).json({ error: 'Unable to revoke unused codes.', requestId });
+      return;
+    }
+
+    const revoked = revokedRows || [];
+    const activationCount = revoked.filter((r) => r.code_type === 'ACTIVATION').length;
+    const recoveryCount = revoked.filter((r) => r.code_type === 'RECOVERY').length;
+
+    await writeDetailedAuditLog(supabase, {
+      req,
+      actorId: req.authUser.id,
+      action: 'ALL_UNUSED_CODES_REVOKED',
+      targetType: 'activation_code_batch',
+      targetId: null,
+      outcome: 'REVOKED',
+      summary: `Revoked ${revoked.length} unused code(s) (${activationCount} activation, ${recoveryCount} recovery) while preserving used history.`,
+      details: {
+        revokedCount: revoked.length,
+        activationCount,
+        recoveryCount,
+      },
+    });
+
+    logInfo('admin-codes-bulk-revoke', 'ALL_UNUSED_CODES_REVOKED', {
+      requestId,
+      adminId: req.authUser.id,
+      revokedCount: revoked.length,
+      activationCount,
+      recoveryCount,
+    });
+
+    res.json({
+      revokedCount: revoked.length,
+      activationCount,
+      recoveryCount,
+      requestId,
+    });
+  } catch (err) {
+    logError('admin-codes-bulk-revoke', 'UNEXPECTED_EXCEPTION', err, {
+      requestId,
+      adminId: req.authUser.id,
+    });
+    res.status(500).json({ error: 'Unexpected error revoking unused codes.', requestId });
   }
 });
 

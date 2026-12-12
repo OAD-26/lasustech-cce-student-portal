@@ -412,6 +412,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [revealedCode, setRevealedCode] = useState<GeneratedCodePayload | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [busyStudentId, setBusyStudentId] = useState<string | null>(null);
+  const [confirmRevokeAllCodes, setConfirmRevokeAllCodes] = useState(false);
+  const [revokingAllCodes, setRevokingAllCodes] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -991,6 +993,40 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     }
   };
 
+  const handleRevokeAllUnusedCodes = async () => {
+    setRevokingAllCodes(true);
+    try {
+      const response = await authFetch('/api/admin/codes/revoke-all-unused', {
+        method: 'POST',
+      });
+      const parsed = await readApiResponse<{
+        revokedCount?: number;
+        activationCount?: number;
+        recoveryCount?: number;
+      }>(response);
+      if (!parsed.ok || !parsed.data) {
+        showToast('Could not revoke unused codes', 'error', parsed.error || undefined);
+        return;
+      }
+      const { revokedCount = 0, activationCount = 0, recoveryCount = 0 } = parsed.data;
+      setConfirmRevokeAllCodes(false);
+      showToast(
+        `Revoked ${revokedCount} unused code(s)`,
+        'info',
+        `${activationCount} activation and ${recoveryCount} recovery code(s) deactivated. Used code history kept.`,
+      );
+      await loadAll();
+    } catch (err) {
+      logClientError('admin-codes', 'REVOKE_ALL_UNUSED_NETWORK_ERROR', err, {
+        endpoint: '/api/admin/codes/revoke-all-unused',
+      });
+      const detail = err instanceof Error ? err.message : 'Connection failed';
+      showToast('Network error revoking unused codes', 'error', detail);
+    } finally {
+      setRevokingAllCodes(false);
+    }
+  };
+
   const handleCopyCode = async () => {
     if (!revealedCode) return;
     try {
@@ -1152,6 +1188,43 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           {error && (
             <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
               {error}
+            </div>
+          )}
+
+          {overview?.publicAuthKeyHealthy === false && (
+            <div
+              role="alert"
+              className="mb-6 rounded-xl border border-red-300 bg-red-50 p-4 text-xs leading-relaxed text-red-950"
+            >
+              <p className="font-semibold">
+                Action Required: Supabase Public API Key is invalid for this project
+              </p>
+              <p className="mt-1">
+                {overview.publicAuthKeyError ||
+                  'SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY does not match SUPABASE_URL.'}{' '}
+                Student login, activation, and password recovery cannot sign in until you copy the
+                matching public/anon key from <strong>Supabase → Project Settings → API</strong> into
+                AI Studio Secrets and Vercel Environment Variables.
+              </p>
+            </div>
+          )}
+
+          {overview?.codePepperConfigured === false && (
+            <div
+              role="alert"
+              className="mb-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950"
+            >
+              <p className="font-semibold">
+                Action Required: CODE_PEPPER is missing in server environment variables
+              </p>
+              <p className="mt-1">
+                Activation and recovery code generation and verification are paused so codes never
+                stop working after a restart. Add one fixed secret named{' '}
+                <code className="font-mono">CODE_PEPPER</code> in both{' '}
+                <strong>AI Studio Secrets</strong> and{' '}
+                <strong>Vercel → Settings → Environment Variables</strong>, restart/redeploy, then
+                issue fresh codes.
+              </p>
             </div>
           )}
 
@@ -1921,16 +1994,6 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                       Recovery Code
                                     </button>
                                   )}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedPaymentStudent(s);
-                                      setSection('payments');
-                                    }}
-                                    className="inline-flex h-8 items-center rounded-md bg-[#0B1F3A] px-2.5 text-xs font-semibold text-white hover:bg-[#132E53]"
-                                  >
-                                    Manage Dues &amp; Code
-                                  </button>
                                 </div>
                               </td>
                             </tr>
@@ -1946,23 +2009,6 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
           {section === 'payments' && (
             <div className="space-y-6">
-              {overview?.codePepperConfigured === false && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950"
-                >
-                  <p className="font-semibold">
-                    Action Required: CODE_PEPPER is not configured in server environment variables
-                  </p>
-                  <p className="mt-1">
-                    Without a fixed <code className="font-mono">CODE_PEPPER</code> set identically across
-                    your server environments (Vercel Project Settings → Environment Variables and local/preview
-                    Secrets), students will receive verification errors when activating codes across deployments
-                    or serverless restarts. Set <code className="font-mono">CODE_PEPPER</code>, redeploy, and
-                    click <strong>Revoke &amp; Replace</strong> for any affected unactivated students.
-                  </p>
-                </div>
-              )}
 
               {/* Record Payment Drawer/Panel */}
               {selectedPaymentStudent && (
@@ -1970,59 +2016,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
                       <p className="text-xs font-semibold text-[#A87E15]">
-                        Update Dues Status or Attach Optional Receipt
+                        Attach Optional Transaction Reference or Receipt
                       </p>
                       <h2 className="mt-1 font-display text-lg font-semibold text-[#0B1F3A]">
                         {selectedPaymentStudent.first_name} {selectedPaymentStudent.surname} ·{' '}
                         <span className="font-mono">{selectedPaymentStudent.matric_number}</span>
                       </h2>
                       <p className="mt-1 text-xs text-slate-600">
-                        Current status:{' '}
-                        <span
-                          className={`font-semibold ${
-                            selectedPaymentStudent.payment_status === 'PAID'
-                              ? 'text-emerald-700'
-                              : selectedPaymentStudent.payment_status === 'REJECTED'
-                                ? 'text-red-700'
-                                : 'text-amber-700'
-                          }`}
-                        >
-                          {selectedPaymentStudent.payment_status}
-                        </span>
+                        Use the <strong>Mark Paid / Mark Unpaid</strong> button beside each student
+                        to change status directly. Use this optional form only when saving a receipt
+                        file or transaction number.
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={busyStudentId === selectedPaymentStudent.id}
-                        onClick={() =>
-                          handleQuickPaymentStatus(
-                            selectedPaymentStudent,
-                            selectedPaymentStudent.payment_status === 'PAID' ? 'UNPAID' : 'PAID',
-                          )
-                        }
-                        className={`inline-flex h-9 items-center rounded-lg border px-3 text-xs font-semibold disabled:opacity-50 ${
-                          selectedPaymentStudent.payment_status === 'PAID'
-                            ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                            : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                        }`}
-                      >
-                        Quick Toggle:{' '}
-                        {selectedPaymentStudent.payment_status === 'PAID'
-                          ? 'Set UNPAID'
-                          : 'Set PAID'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedPaymentStudent(null);
-                          setReceiptFile(null);
-                        }}
-                        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPaymentStudent(null);
+                        setReceiptFile(null);
+                      }}
+                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
                   </div>
 
                   <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -2130,27 +2145,18 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         ? 'Uploading Receipt...'
                         : submittingPayment
                           ? 'Saving...'
-                          : 'Approve Payment (Mark PAID)'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={submittingPayment || busyStudentId === selectedPaymentStudent.id}
-                      onClick={async () => {
-                        await handleQuickPaymentStatus(selectedPaymentStudent, 'UNPAID');
-                        setSelectedPaymentStudent(null);
-                        setReceiptFile(null);
-                      }}
-                      className="inline-flex h-10 items-center rounded-lg border border-amber-300 bg-amber-50 px-4 text-sm font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
-                    >
-                      Mark UNPAID
+                          : 'Save Receipt & Mark Paid'}
                     </button>
                     <button
                       type="button"
                       disabled={submittingPayment}
-                      onClick={() => handleRecordPayment('REJECTED')}
-                      className="inline-flex h-10 items-center rounded-lg border border-red-300 bg-white px-4 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                      onClick={() => {
+                        setSelectedPaymentStudent(null);
+                        setReceiptFile(null);
+                      }}
+                      className="inline-flex h-10 items-center rounded-lg border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 hover:bg-slate-50"
                     >
-                      Reject Submission
+                      Cancel
                     </button>
                   </div>
                 </section>
@@ -2158,14 +2164,50 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
               {/* Dues & Activation Code Control Table */}
               <section className="rounded-xl border border-slate-200 bg-white">
-                <div className="border-b border-slate-200 px-5 py-4">
-                  <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
-                    Student Dues &amp; Single-Use Activation Codes (CCE-XXXX-XXX)
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    Switch students between PAID and UNPAID in one click, or open Record Dues to attach an
-                    optional transaction ID or receipt image. Activation codes can be generated once PAID.
-                  </p>
+                <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-[#0B1F3A]">
+                      Student Dues &amp; Single-Use Activation Codes (CCE-XXXX-XXX)
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      Click <strong>Mark Paid</strong> or <strong>Mark Unpaid</strong> beside a
+                      student to change payment status immediately. Optional receipt images or
+                      transaction IDs can be attached per student.
+                    </p>
+                  </div>
+
+                  {confirmRevokeAllCodes ? (
+                    <div className="flex flex-wrap items-center gap-2 self-start rounded-lg border border-red-200 bg-red-50 px-3 py-2 sm:self-center">
+                      <span className="text-xs font-medium text-red-900">
+                        Revoke all unused codes?
+                      </span>
+                      <button
+                        type="button"
+                        disabled={revokingAllCodes}
+                        onClick={handleRevokeAllUnusedCodes}
+                        className="inline-flex h-8 items-center rounded-md bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                      >
+                        {revokingAllCodes ? 'Revoking...' : 'Confirm Revoke All'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={revokingAllCodes}
+                        onClick={() => setConfirmRevokeAllCodes(false)}
+                        className="inline-flex h-8 items-center rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRevokeAllCodes(true)}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 self-start rounded-lg border border-red-300 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 sm:self-center"
+                    >
+                      <Ban className="h-3.5 w-3.5" />
+                      Revoke All Unused Codes
+                    </button>
+                  )}
                 </div>
 
                 {students.length === 0 ? (
@@ -2244,19 +2286,19 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                               </td>
                               <td className="px-5 py-3 text-right">
                                 <div className="inline-flex flex-wrap items-center justify-end gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedPaymentStudent(s);
-                                      setReceiptFile(null);
-                                      setPayReceipt('');
-                                      setPayNotes('');
-                                    }}
-                                    className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                  >
-                                    <CreditCard className="h-3.5 w-3.5" />
-                                    Receipt / Details
-                                  </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedPaymentStudent(s);
+                                        setReceiptFile(null);
+                                        setPayReceipt('');
+                                        setPayNotes('');
+                                      }}
+                                      className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                    >
+                                      <CreditCard className="h-3.5 w-3.5" />
+                                      Attach Receipt
+                                    </button>
 
                                   {s.activation_status === 'ACTIVATED' ? (
                                     <button

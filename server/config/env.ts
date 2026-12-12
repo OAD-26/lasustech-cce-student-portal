@@ -32,6 +32,11 @@ function sanitizeAuthDomain(raw: string): string {
   return cleaned;
 }
 
+export interface PublicKeyCandidate {
+  envName: string;
+  key: string;
+}
+
 export function getEnvConfig() {
   const supabaseUrl = (
     process.env.SUPABASE_URL ||
@@ -39,13 +44,29 @@ export function getEnvConfig() {
     ''
   ).trim();
 
-  const supabaseAnonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-    ''
-  ).trim();
+  const rawCandidates: PublicKeyCandidate[] = [
+    { envName: 'SUPABASE_PUBLISHABLE_KEY', key: (process.env.SUPABASE_PUBLISHABLE_KEY || '').trim() },
+    { envName: 'SUPABASE_ANON_KEY', key: (process.env.SUPABASE_ANON_KEY || '').trim() },
+    {
+      envName: 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+      key: (process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '').trim(),
+    },
+    {
+      envName: 'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+      key: (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '').trim(),
+    },
+  ];
+
+  const seenKeys = new Set<string>();
+  const supabasePublicKeyCandidates: PublicKeyCandidate[] = [];
+  for (const item of rawCandidates) {
+    if (item.key && !seenKeys.has(item.key)) {
+      seenKeys.add(item.key);
+      supabasePublicKeyCandidates.push(item);
+    }
+  }
+
+  const supabaseAnonKey = supabasePublicKeyCandidates[0]?.key || '';
 
   const supabaseServiceRoleKey = (
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
@@ -64,6 +85,7 @@ export function getEnvConfig() {
     nodeEnv: process.env.NODE_ENV || 'development',
     supabaseUrl,
     supabaseAnonKey,
+    supabasePublicKeyCandidates,
     supabaseServiceRoleKey,
     activationCodePepper: configuredPepper || ephemeralPepper,
     codePepperConfigured: Boolean(configuredPepper),

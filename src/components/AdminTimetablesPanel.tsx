@@ -3,6 +3,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Pencil,
   RefreshCw,
   Trash2,
   Upload,
@@ -73,6 +74,20 @@ export function AdminTimetablesPanel({ authFetch }: AdminTimetablesPanelProps) {
   const [attachment, setAttachment] = useState<UploadedMediaRef | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Inline edit state
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editCourseCode, setEditCourseCode] = useState('');
+  const [editCourseTitle, setEditCourseTitle] = useState('');
+  const [editLecturer, setEditLecturer] = useState('');
+  const [editVenue, setEditVenue] = useState('');
+  const [editDay, setEditDay] = useState('Monday');
+  const [editStartTime, setEditStartTime] = useState('');
+  const [editEndTime, setEditEndTime] = useState('');
+  const [editSpecificDate, setEditSpecificDate] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editIsPublic, setEditIsPublic] = useState(true);
 
   const loadItems = useCallback(async () => {
     setLoading(true);
@@ -218,6 +233,57 @@ export function AdminTimetablesPanel({ authFetch }: AdminTimetablesPanelProps) {
     }
   };
 
+  const handleStartEdit = (item: TimetableNoticeRecord) => {
+    setEditingId(item.id);
+    setEditTitle(item.title || '');
+    setEditCourseCode(item.course_code || '');
+    setEditCourseTitle(item.course_title || '');
+    setEditLecturer(item.lecturer_name || '');
+    setEditVenue(item.venue || '');
+    setEditDay(item.day_of_week || 'Monday');
+    setEditStartTime(item.start_time || '');
+    setEditEndTime(item.end_time || '');
+    setEditSpecificDate(item.specific_date || '');
+    setEditNotes(item.notes || '');
+    setEditIsPublic(item.is_public);
+  };
+
+  const handleSaveEdit = async (itemId: string) => {
+    setBusyId(itemId);
+    try {
+      const response = await authFetch(`/api/admin/timetables/${itemId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: editTitle.trim() || null,
+          courseCode: editCourseCode.trim(),
+          courseTitle: editCourseTitle.trim(),
+          lecturerName: editLecturer.trim(),
+          venue: editVenue.trim(),
+          dayOfWeek: editDay,
+          startTime: editStartTime.trim(),
+          endTime: editEndTime.trim(),
+          specificDate: editSpecificDate.trim() || null,
+          notes: editNotes.trim() || null,
+          isPublic: editIsPublic,
+        }),
+      });
+      const parsed = await readApiResponse(response);
+      if (!parsed.ok) {
+        showToast('Could not update entry', 'error', parsed.error || undefined);
+        return;
+      }
+      showToast('Timetable / Notice updated', 'success');
+      setEditingId(null);
+      await loadItems();
+    } catch (err) {
+      logClientError('admin-timetables', 'EDIT_FAILED', err, { itemId });
+      showToast('Network error updating entry', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleDelete = async (item: TimetableNoticeRecord) => {
     setBusyId(item.id);
     try {
@@ -230,6 +296,7 @@ export function AdminTimetablesPanel({ authFetch }: AdminTimetablesPanelProps) {
         return;
       }
       showToast('Entry deleted', 'info');
+      if (editingId === item.id) setEditingId(null);
       await loadItems();
     } catch (err) {
       logClientError('admin-timetables', 'DELETE_FAILED', err);
@@ -572,93 +639,268 @@ export function AdminTimetablesPanel({ authFetch }: AdminTimetablesPanelProps) {
           </div>
         ) : (
           <div className="divide-y divide-slate-200">
-            {filtered.map((item) => (
-              <article key={item.id} className="p-5 sm:p-6">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                      <span className="font-semibold text-[#A87E15]">
-                        {formatScheduleTypeLabel(item.schedule_type)}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono font-semibold text-[#0B1F3A]">
-                        {item.course_code}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={`font-semibold ${
-                          item.is_public ? 'text-emerald-700' : 'text-slate-600'
-                        }`}
-                      >
-                        {item.is_public ? 'Public + Students' : 'Students Only'}
-                      </span>
+            {filtered.map((item) => {
+              const isEditing = editingId === item.id;
+              return (
+                <article key={item.id} className="p-5 sm:p-6">
+                  {isEditing ? (
+                    <div className="rounded-xl border border-[#0B1F3A]/20 bg-slate-50 p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs font-semibold text-[#0B1F3A]">
+                          Edit {formatScheduleTypeLabel(item.schedule_type)}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="text-xs font-medium text-slate-600 hover:text-slate-900"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Headline / Notice Title
+                          </label>
+                          <input
+                            type="text"
+                            value={editTitle}
+                            onChange={(e) => setEditTitle(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Course Code
+                          </label>
+                          <input
+                            type="text"
+                            value={editCourseCode}
+                            onChange={(e) => setEditCourseCode(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs uppercase"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Course Title / Scope
+                          </label>
+                          <input
+                            type="text"
+                            value={editCourseTitle}
+                            onChange={(e) => setEditCourseTitle(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Lecturer / Office
+                          </label>
+                          <input
+                            type="text"
+                            value={editLecturer}
+                            onChange={(e) => setEditLecturer(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Venue
+                          </label>
+                          <input
+                            type="text"
+                            value={editVenue}
+                            onChange={(e) => setEditVenue(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Day of Week
+                          </label>
+                          <select
+                            value={editDay}
+                            onChange={(e) => setEditDay(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          >
+                            {DAYS_OF_WEEK.map((day) => (
+                              <option key={day} value={day}>
+                                {day}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Specific Date
+                          </label>
+                          <input
+                            type="date"
+                            value={editSpecificDate}
+                            onChange={(e) => setEditSpecificDate(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Start Time
+                          </label>
+                          <input
+                            type="text"
+                            value={editStartTime}
+                            onChange={(e) => setEditStartTime(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            End Time
+                          </label>
+                          <input
+                            type="text"
+                            value={editEndTime}
+                            onChange={(e) => setEditEndTime(e.target.value)}
+                            className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Notes / Instructions
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={editNotes}
+                          onChange={(e) => setEditNotes(e.target.value)}
+                          className="mt-1 w-full rounded-md border border-slate-300 bg-white p-2.5 text-xs"
+                        />
+                      </div>
+
+                      <label className="flex items-center gap-2 text-xs font-medium text-slate-800">
+                        <input
+                          type="checkbox"
+                          checked={editIsPublic}
+                          onChange={(e) => setEditIsPublic(e.target.checked)}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Show on Public Portal homepage</span>
+                      </label>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => handleSaveEdit(item.id)}
+                          className="inline-flex h-8 items-center rounded-md bg-[#0B1F3A] px-3 text-xs font-semibold text-white hover:bg-[#132E53] disabled:opacity-60"
+                        >
+                          {busyId === item.id ? 'Saving...' : 'Save Changes'}
+                        </button>
+                      </div>
                     </div>
+                  ) : (
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                          <span className="font-semibold text-[#A87E15]">
+                            {formatScheduleTypeLabel(item.schedule_type)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono font-semibold text-[#0B1F3A]">
+                            {item.course_code}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={`font-semibold ${
+                              item.is_public ? 'text-emerald-700' : 'text-slate-600'
+                            }`}
+                          >
+                            {item.is_public ? 'Public + Students' : 'Students Only'}
+                          </span>
+                        </div>
 
-                    <h3 className="mt-1.5 font-display text-base font-semibold text-[#0B1F3A]">
-                      {item.title || item.course_title}
-                    </h3>
-                    {item.title && item.course_title && item.title !== item.course_title && (
-                      <p className="mt-0.5 text-xs font-medium text-slate-700">{item.course_title}</p>
-                    )}
+                        <h3 className="mt-1.5 font-display text-base font-semibold text-[#0B1F3A]">
+                          {item.title || item.course_title}
+                        </h3>
+                        {item.title && item.course_title && item.title !== item.course_title && (
+                          <p className="mt-0.5 text-xs font-medium text-slate-700">{item.course_title}</p>
+                        )}
 
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                      <span>Lecturer / Office: {item.lecturer_name}</span>
-                      <span>Venue: {item.venue}</span>
-                      <span>
-                        Schedule: {item.day_of_week}
-                        {item.start_time && item.start_time !== '—'
-                          ? ` · ${item.start_time} – ${item.end_time}`
-                          : ''}
-                        {item.specific_date ? ` (${item.specific_date})` : ''}
-                      </span>
+                        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                          <span>Lecturer / Office: {item.lecturer_name}</span>
+                          <span>Venue: {item.venue}</span>
+                          <span>
+                            Schedule: {item.day_of_week}
+                            {item.start_time && item.start_time !== '—'
+                              ? ` · ${item.start_time} – ${item.end_time}`
+                              : ''}
+                            {item.specific_date ? ` (${item.specific_date})` : ''}
+                          </span>
+                        </div>
+
+                        {item.notes && (
+                          <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                            {item.notes}
+                          </p>
+                        )}
+
+                        <TimetableAttachmentPreview
+                          url={item.attachment_signed_url}
+                          mimeType={item.attachment_mime_type}
+                          fileName={item.attachment_file_name}
+                          title={item.title || item.course_title}
+                        />
+                      </div>
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => handleStartEdit(item)}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => handleTogglePublic(item)}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          {item.is_public ? (
+                            <>
+                              <EyeOff className="h-3.5 w-3.5" />
+                              Students Only
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="h-3.5 w-3.5" />
+                              Show Public
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => handleDelete(item)}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-red-300 px-2.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      </div>
                     </div>
-
-                    {item.notes && (
-                      <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-600">
-                        {item.notes}
-                      </p>
-                    )}
-
-                    <TimetableAttachmentPreview
-                      url={item.attachment_signed_url}
-                      mimeType={item.attachment_mime_type}
-                      fileName={item.attachment_file_name}
-                      title={item.title || item.course_title}
-                    />
-                  </div>
-
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={busyId === item.id}
-                      onClick={() => handleTogglePublic(item)}
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    >
-                      {item.is_public ? (
-                        <>
-                          <EyeOff className="h-3.5 w-3.5" />
-                          Students Only
-                        </>
-                      ) : (
-                        <>
-                          <Eye className="h-3.5 w-3.5" />
-                          Show Public
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === item.id}
-                      onClick={() => handleDelete(item)}
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-red-300 px-2.5 text-xs font-medium text-red-700 hover:bg-red-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              </article>
-            ))}
+                  )}
+                </article>
+              );
+            })}
           </div>
         )}
       </section>

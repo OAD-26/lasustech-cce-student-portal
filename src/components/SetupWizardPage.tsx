@@ -31,6 +31,7 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
   const [receiptSqlContent, setReceiptSqlContent] = useState<string>('');
   const [coursesMediaSqlContent, setCoursesMediaSqlContent] = useState<string>('');
   const [showSql, setShowSql] = useState(false);
+  const [selectedSqlFile, setSelectedSqlFile] = useState<'001' | '003' | '004' | '005' | '006'>('001');
 
   const [username, setUsername] = useState('');
   const [matricNumber, setMatricNumber] = useState('');
@@ -268,10 +269,32 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {[
-                { name: 'SUPABASE_URL', ok: setupStatus?.env.supabaseUrlPresent },
-                { name: 'SUPABASE_PUBLISHABLE_KEY', ok: setupStatus?.env.supabaseAnonKeyPresent },
-                { name: 'SUPABASE_SECRET_KEY', ok: setupStatus?.env.supabaseServiceRolePresent },
-                { name: 'CODE_PEPPER', ok: setupStatus?.env.codePepperPresent },
+                {
+                  name: 'SUPABASE_URL',
+                  ok: setupStatus?.env.supabaseUrlPresent,
+                  label: setupStatus?.env.supabaseUrlPresent ? 'Set' : 'Missing',
+                },
+                {
+                  name: 'SUPABASE_PUBLISHABLE_KEY',
+                  ok:
+                    Boolean(setupStatus?.env.supabaseAnonKeyPresent) &&
+                    setupStatus?.publicAuthKeyHealthy !== false,
+                  label: !setupStatus?.env.supabaseAnonKeyPresent
+                    ? 'Missing'
+                    : setupStatus?.publicAuthKeyHealthy === false
+                      ? 'Invalid Key'
+                      : 'Set',
+                },
+                {
+                  name: 'SUPABASE_SECRET_KEY',
+                  ok: setupStatus?.env.supabaseServiceRolePresent,
+                  label: setupStatus?.env.supabaseServiceRolePresent ? 'Set' : 'Missing',
+                },
+                {
+                  name: 'CODE_PEPPER',
+                  ok: setupStatus?.env.codePepperPresent,
+                  label: setupStatus?.env.codePepperPresent ? 'Set' : 'Missing',
+                },
               ].map((item) => (
                 <div
                   key={item.name}
@@ -280,20 +303,42 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
                   <span className="font-mono text-xs font-medium text-slate-800">{item.name}</span>
                   <span
                     className={`text-xs font-semibold ${
-                      !setupStatus ? 'text-slate-500' : item.ok ? 'text-emerald-700' : 'text-amber-700'
+                      !setupStatus
+                        ? 'text-slate-500'
+                        : item.ok
+                          ? 'text-emerald-700'
+                          : item.label === 'Invalid Key'
+                            ? 'text-red-700'
+                            : 'text-amber-700'
                     }`}
                   >
-                    {!setupStatus ? 'Checking...' : item.ok ? 'Set' : 'Missing'}
+                    {!setupStatus ? 'Checking...' : item.label}
                   </span>
                 </div>
               ))}
             </div>
 
+            {setupStatus?.publicAuthKeyHealthy === false && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-red-300 bg-red-50 p-3.5 text-xs leading-relaxed text-red-900"
+              >
+                <p className="font-semibold">Supabase Public Key Mismatch Detected</p>
+                <p className="mt-1">
+                  {setupStatus.publicAuthKeyError ||
+                    'Your SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY was rejected by Supabase Auth (Invalid API key).'}{' '}
+                  Copy the exact public/anon key from{' '}
+                  <strong>Supabase Dashboard → Project Settings → API</strong> and update it in AI
+                  Studio Secrets and Vercel Environment Variables.
+                </p>
+              </div>
+            )}
+
             <p className="mt-3 text-xs text-slate-500">
-              <code>CODE_PEPPER</code> must be a persistent random secret set identically in Vercel
-              Environment Variables so student activation codes verify reliably across serverless
-              instances. Also configure <code>PORTAL_AUTH_DOMAIN</code> and{' '}
-              <code>ADMIN_BOOTSTRAP_KEY</code>.
+              <code>CODE_PEPPER</code> must be a persistent random secret set identically in AI Studio
+              Secrets and Vercel Environment Variables so student activation and recovery codes verify
+              reliably across restarts and serverless deployments. Also configure{' '}
+              <code>PORTAL_AUTH_DOMAIN</code> and <code>ADMIN_BOOTSTRAP_KEY</code>.
             </p>
           </section>
 
@@ -389,14 +434,46 @@ export function SetupWizardPage({ onNavigate }: SetupWizardPageProps) {
               </button>
             </div>
 
-            {showSql && sqlContent && (
-              <pre className="mt-4 max-h-80 overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">
-                {needsUpgrade && upgradeSqlContent
-                  ? upgradeSqlContent
-                  : setupStatus?.needsMediaUpgradeMigration && mediaSqlContent
-                    ? mediaSqlContent
-                    : sqlContent}
-              </pre>
+            {showSql && (
+              <div className="mt-4 space-y-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: '001', label: '001 Initial Schema', content: sqlContent },
+                      { id: '003', label: '003 Matric & Admin', content: upgradeSqlContent },
+                      { id: '004', label: '004 Media & Timetables', content: mediaSqlContent },
+                      { id: '005', label: '005 Payment Receipts', content: receiptSqlContent },
+                      { id: '006', label: '006 Courses & Media Centre', content: coursesMediaSqlContent },
+                    ] as const
+                  )
+                    .filter((item) => Boolean(item.content))
+                    .map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setSelectedSqlFile(item.id)}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                          selectedSqlFile === item.id
+                            ? 'bg-[#0B1F3A] text-white'
+                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                </div>
+                <pre className="max-h-80 overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">
+                  {selectedSqlFile === '006'
+                    ? coursesMediaSqlContent || sqlContent
+                    : selectedSqlFile === '005'
+                      ? receiptSqlContent || sqlContent
+                      : selectedSqlFile === '004'
+                        ? mediaSqlContent || sqlContent
+                        : selectedSqlFile === '003'
+                          ? upgradeSqlContent || sqlContent
+                          : sqlContent}
+                </pre>
+              </div>
             )}
           </section>
 

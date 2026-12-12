@@ -10,6 +10,8 @@ interface StudentAuthProps {
   onNavigate: (route: PortalRoute) => void;
 }
 
+const RESERVED_ADMIN_MATRIC = '260403010001';
+
 function cleanMatricInput(raw: string): string {
   return raw.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u2010-\u2015\u2212\s-]+/g, '');
 }
@@ -63,6 +65,10 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (cleanMatricInput(matricNumber) === RESERVED_ADMIN_MATRIC) {
+      setError(`${RESERVED_ADMIN_MATRIC} is reserved for Administrator Login. Open Admin Login instead.`);
+      return;
+    }
     setLoading(true);
     try {
       const result = await signInStudent(matricNumber, password);
@@ -80,6 +86,10 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
   const handleRecover = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (cleanMatricInput(matricNumber) === RESERVED_ADMIN_MATRIC) {
+      setError(`${RESERVED_ADMIN_MATRIC} is reserved for Administrator Login.`);
+      return;
+    }
     if (newPassword !== confirmNewPassword) {
       setError('New passwords do not match.');
       return;
@@ -471,6 +481,10 @@ function StudentActivationFlow({ onSuccess }: { onSuccess: (activatedMatric: str
   const handleVerifyIdentity = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (cleanMatricInput(matricNumber) === RESERVED_ADMIN_MATRIC) {
+      setError(`${RESERVED_ADMIN_MATRIC} is reserved for Administrator Login.`);
+      return;
+    }
     setLoading(true);
     try {
       const response = await fetch('/api/auth/student/activate/verify-identity', {

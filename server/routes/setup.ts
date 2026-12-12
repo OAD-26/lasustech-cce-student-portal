@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Router, type Response } from 'express';
 import { getEnvConfig, getEnvStatus } from '../config/env.ts';
-import { getSupabaseAdmin } from '../config/supabase.ts';
+import { checkSupabasePublicKeyHealth, getSupabaseAdmin } from '../config/supabase.ts';
 import { requireAdmin, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { authRateLimiter } from '../middleware/rateLimit.ts';
 import {
@@ -214,11 +214,14 @@ router.get('/status', async (req: AuthenticatedRequest, res: Response) => {
       isMissingRelationOrColumn(mediaColumnsError) ||
       isMissingRelationOrColumn(timetableColumnsError);
 
+    const publicKeyHealth = await checkSupabasePublicKeyHealth(true);
+
     logInfo('setup-status', 'CHECK_OK', {
       requestId,
       actorId: req.authUser?.id || null,
       adminCount: adminCount || 0,
       needsMediaUpgradeMigration,
+      publicAuthKeyHealthy: publicKeyHealth.healthy,
       runtimeSource: envStatus.runtimeSource,
     });
 
@@ -228,10 +231,14 @@ router.get('/status', async (req: AuthenticatedRequest, res: Response) => {
       needsUpgradeMigration: false,
       needsMediaUpgradeMigration,
       hasAdmin: (adminCount || 0) > 0,
+      publicAuthKeyHealthy: publicKeyHealth.healthy,
+      publicAuthKeyError: publicKeyHealth.error,
       env: envStatus,
-      message: needsMediaUpgradeMigration
-        ? 'Core tables are ready. Optional migration 004_announcements_media_and_timetables.sql is available to enable native media & timetable columns.'
-        : 'Supabase PostgreSQL and Auth are connected and ready.',
+      message: !publicKeyHealth.healthy
+        ? publicKeyHealth.error || 'Supabase public key (SUPABASE_PUBLISHABLE_KEY / SUPABASE_ANON_KEY) is invalid.'
+        : needsMediaUpgradeMigration
+          ? 'Core tables are ready. Optional migration 004_announcements_media_and_timetables.sql is available to enable native media & timetable columns.'
+          : 'Supabase PostgreSQL and Auth are connected and ready.',
       requestId,
     });
   } catch (err) {
