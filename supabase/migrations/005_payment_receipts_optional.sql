@@ -15,3 +15,8 @@ ALTER TABLE public.payments
 INSERT INTO storage.buckets (id, name, public)
 VALUES ('payment-receipts', 'payment-receipts', false)
 ON CONFLICT (id) DO NOTHING;
+
+-- Ensure private bucket for payment receipts exists
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('payment-receipts', 'payment-receipts', false)
+ON CONFLICT (id) DO NOTHING;

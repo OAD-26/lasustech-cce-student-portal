@@ -699,15 +699,17 @@ export async function fetchDepartmentalMediaItems(
     .select(
       'id, title, description, category, media_type, storage_bucket, storage_path, mime_type, is_public, file_name, external_media_url, created_at',
     )
+    .not('category', 'like', '%:%')
     .order('created_at', { ascending: false })
-    .limit(limit * 2);
+    .limit(limit);
 
   if (primaryRes.error && isSchemaUpgradeMissingError(primaryRes.error)) {
     const fallbackRes = await supabase
       .from('media_items')
       .select('id, title, description, category, media_type, storage_bucket, storage_path, mime_type, created_at')
+      .not('category', 'like', '%:%')
       .order('created_at', { ascending: false })
-      .limit(limit * 2);
+      .limit(limit);
 
     rows = (fallbackRes.data as Record<string, unknown>[] | null) || null;
     queryErr = fallbackRes.error;

@@ -134,7 +134,7 @@ function PortalShell() {
     loadPublicOverview();
   }, [loadPublicOverview]);
 
-  const handleNavigate = (nextRoute: PortalRoute, sectionId?: string) => {
+  const handleNavigate = useCallback((nextRoute: PortalRoute, sectionId?: string) => {
     setRoute(nextRoute);
 
     if (typeof window !== 'undefined' && nextRoute === 'home') {
@@ -151,7 +151,7 @@ function PortalShell() {
     } else {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  };
+  }, []);
 
   const portalUnavailable =
     publicOverview !== null && (!publicOverview.connected || !publicOverview.schemaReady);
@@ -199,7 +199,12 @@ function PortalShell() {
           <StudentActivationPage portalUnavailable={portalUnavailable} onNavigate={handleNavigate} />
         )}
 
-        {route === 'student-dashboard' && <StudentDashboardPage onNavigate={handleNavigate} />}
+        {route === 'student-dashboard' &&
+          (user?.role === 'student' ? (
+            <StudentDashboardPage onNavigate={handleNavigate} />
+          ) : (
+            <StudentLoginPage portalUnavailable={portalUnavailable} onNavigate={handleNavigate} />
+          ))}
       </Suspense>
     </div>
   );

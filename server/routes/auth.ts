@@ -79,7 +79,7 @@ async function findAuthUserByEmail(supabaseAdmin: SupabaseAdminClient, email: st
     if (error || !data?.users?.length) {
       return null;
     }
-    const match = data.users.find((u) => (u.email || '').trim().toLowerCase() === target);
+    const match = (data.users as Array<{ id: string; email?: string }>).find((u) => (u.email || '').trim().toLowerCase() === target);
     if (match) {
       return match;
     }
@@ -781,7 +781,7 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
         'id, role, username, first_name, surname, matric_number, admin_code_hash, failed_login_attempts, locked_until, is_active',
       )
       .eq('role', 'admin')
-      .ilike('username', cleanUsername)
+      .ilike('username', cleanUsername.replace(/[\\%_]/g, (m) => `\\${m}`))
       .maybeSingle();
 
     if (profileErr) {
@@ -886,13 +886,13 @@ router.post('/admin/login', authRateLimiter, async (req: Request, res: Response)
 
     const cfg = getEnvConfig();
     let codeMatches = false;
-    if (cfg.adminActivationCode) {
-      codeMatches = safeStringEqual(cleanAdminCode, cfg.adminActivationCode);
-    } else if (adminProfile.admin_code_hash) {
+    if (adminProfile.admin_code_hash) {
       codeMatches = safeStringEqual(
         hashAdminActivationCode(cleanAdminCode),
         adminProfile.admin_code_hash,
       );
+    } else if (cfg.adminActivationCode) {
+      codeMatches = safeStringEqual(cleanAdminCode, cfg.adminActivationCode);
     }
 
     if (!codeMatches) {
@@ -1308,7 +1308,7 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
         requestId,
         studentId: student.id,
         userId: targetUserId,
-        error: verifyLogin.errorMessage,
+        error: (verifyLogin as { errorMessage?: string }).errorMessage,
       });
       await supabaseAdmin.auth.admin.updateUserById(targetUserId, {
         password,
@@ -1321,7 +1321,7 @@ router.post('/student/activate/complete', authRateLimiter, async (req: Request, 
       logError(
         'auth-student-activate-complete',
         'POST_CREATE_SIGNIN_VERIFY_FAILED',
-        new Error(verifyLogin.errorMessage),
+        new Error((verifyLogin as { errorMessage?: string }).errorMessage),
         {
           requestId,
           studentId: student.id,
@@ -1825,7 +1825,7 @@ router.post('/student/recover', authRateLimiter, async (req: Request, res: Respo
       logError(
         'auth-student-recover',
         'POST_RECOVERY_SIGNIN_VERIFY_FAILED',
-        new Error(verifyLogin.errorMessage),
+        new Error((verifyLogin as { errorMessage?: string }).errorMessage),
         {
           requestId,
           studentId: student.id,

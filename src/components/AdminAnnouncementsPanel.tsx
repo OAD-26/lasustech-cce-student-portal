@@ -233,7 +233,7 @@ export function AdminAnnouncementsPanel({
       } else if (mediaMode === 'url' && externalMediaUrl.trim()) {
         payload.mediaType = externalMediaType;
         payload.externalMediaUrl = externalMediaUrl.trim();
-      } else if (editingId && (clearExistingMedia || mediaMode === 'none')) {
+      } else if (editingId && (clearExistingMedia || mediaMode === 'none' || (mediaMode === 'url' && !externalMediaUrl.trim()))) {
         payload.clearMedia = true;
       }
 

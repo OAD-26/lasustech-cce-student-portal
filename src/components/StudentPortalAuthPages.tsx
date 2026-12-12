@@ -1,4 +1,4 @@
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, ShieldAlert } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Copy, Eye, EyeOff, KeyRound, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
@@ -12,6 +12,33 @@ interface StudentAuthProps {
 
 function cleanMatricInput(raw: string): string {
   return raw.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u2010-\u2015\u2212\s-]+/g, '');
+}
+
+function generateStrongPassword(length = 12): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*';
+  const all = upper + lower + digits + symbols;
+
+  const pick = (charset: string) => {
+    const buf = new Uint32Array(1);
+    window.crypto.getRandomValues(buf);
+    return charset[buf[0] % charset.length];
+  };
+
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < length) {
+    chars.push(pick(all));
+  }
+
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const buf = new Uint32Array(1);
+    window.crypto.getRandomValues(buf);
+    const j = buf[0] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
 }
 
 export function StudentLoginPage({ portalUnavailable = false, onNavigate }: StudentAuthProps) {
@@ -295,9 +322,45 @@ export function StudentLoginPage({ portalUnavailable = false, onNavigate }: Stud
                 />
               </div>
               <div>
-                <label htmlFor="recover-new-pass" className="block text-xs font-semibold text-slate-700">
-                  New Password (minimum 8 characters)
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="recover-new-pass" className="block text-xs font-semibold text-slate-700">
+                    New Password (minimum 8 characters)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const generated = generateStrongPassword(12);
+                        setNewPassword(generated);
+                        setConfirmNewPassword(generated);
+                        setShowNewPassword(true);
+                        setShowConfirmNewPassword(true);
+                        showToast('Password generated', 'success', 'Copy and save this password before submitting.');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-[#0B1F3A] hover:bg-slate-100"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Generate Password
+                    </button>
+                    {newPassword && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(newPassword);
+                            showToast('New password copied', 'success');
+                          } catch {
+                            showToast('Unable to copy automatically', 'error', 'Please copy the password from the box.');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        <Copy className="h-3 w-3" />
+                        Copy
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <div className="relative mt-1.5">
                   <input
                     id="recover-new-pass"

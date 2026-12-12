@@ -25,7 +25,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import type {
@@ -353,6 +353,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [duesAmount, setDuesAmount] = useState('500');
   const [supportEmail, setSupportEmail] = useState('');
   const [supportOffice, setSupportOffice] = useState('');
+  const settingsSeededRef = useRef(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
   // Student filters & add form
@@ -434,7 +435,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       }
 
       setOverview(parsedOverview.data);
-      if (parsedOverview.data.settings) {
+      if (parsedOverview.data.settings && !settingsSeededRef.current) {
+        settingsSeededRef.current = true;
         const defaultAmt = String(parsedOverview.data.settings.class_dues_amount_ngn ?? 500);
         setDuesAmount(defaultAmt);
         setPayAmount(defaultAmt);
@@ -576,8 +578,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     const link = document.createElement('a');
     link.href = url;
     link.download = 'lasustech_cce_100l_students_template.csv';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
   const handleCsvFileChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -992,7 +996,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     try {
       await navigator.clipboard.writeText(revealedCode.plaintextCode);
       setCopiedCode(true);
-      showToast('Activation code copied', 'success', revealedCode.plaintextCode);
+      showToast(`${revealedCode.kind === 'RECOVERY' ? 'Recovery' : 'Activation'} code copied`, 'success');
       window.setTimeout(() => setCopiedCode(false), 2500);
     } catch (err) {
       logClientError('admin-codes', 'COPY_CODE_CLIPBOARD_FAILED', err);
